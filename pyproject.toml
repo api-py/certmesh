@@ -56,26 +56,23 @@ classifiers = [
 ]
 
 dependencies = [
-    "requests>=2.31.0",
-    "tenacity>=8.2.0",
-    "hvac>=2.1.0",
-    "cryptography>=41.0.0",
-    "PyYAML>=6.0.1",
-    "boto3>=1.28.0",
-    "click>=8.1.0",
-    "python-dotenv>=1.0.0",
-    "fastapi>=0.115.0",
-    "uvicorn[standard]>=0.30.0",
-    "gunicorn>=22.0.0",
-    "pyjwt[crypto]>=2.8.0",
-    "prometheus-client>=0.20.0",
-    "httpx>=0.27.0",
-    "pydantic>=2.0",
-    "slowapi>=0.1.9",
-    "python-json-logger>=2.0.0",
-    "acme>=2.0.0",
-    "josepy>=1.13.0",
+    "boto3>=1.43",
+    "click>=8.3",
+    "cryptography>=46",
+    "pydantic>=2.12",
+    "PyYAML>=6.0.3",
+    "requests>=2.32.5",
 ]
+
+[project.optional-dependencies]
+api = [
+    "fastapi>=0.140",
+    "prometheus-client>=0.24",
+    "pyjwt[crypto]>=2.11",
+    "uvicorn>=0.45",
+]
+mcp = ["mcp>=2.0,<3"]
+all = ["certmesh[api,mcp]"]
 
 [project.scripts]
 certmesh = "certmesh.cli:main"
@@ -90,6 +87,7 @@ Changelog = "https://github.com/api-py/certmesh/blob/main/CHANGELOG.md"
 [dependency-groups]
 dev = [
     "hypothesis>=6.150",
+    "httpx>=0.28",
     "moto[acm,route53,secretsmanager]>=5.1",
     "mypy>=1.19",
     "pytest>=9.0",
@@ -98,6 +96,7 @@ dev = [
     "ruff>=0.14",
     "types-PyYAML>=6.0.12",
     "types-requests>=2.32.4",
+    "pytest-xdist>=3.9.0",
 ]
 
 # ---------------------------------------------------------------------------
@@ -106,11 +105,8 @@ dev = [
 [tool.hatch.build.targets.wheel]
 packages = ["src/certmesh"]
 
-[tool.hatch.build.targets.wheel.force-include]
-"config/config.yaml" = "certmesh/config/config.yaml"
-
 [tool.hatch.build.targets.sdist]
-include = ["/src/certmesh", "/config", "/tests", "/README.md", "/LICENSE", "/pyproject.toml"]
+include = ["/src/certmesh", "/tests", "/README.md", "/LICENSE", "/pyproject.toml"]
 
 # ---------------------------------------------------------------------------
 # ruff
@@ -131,7 +127,6 @@ select = [
     "B",    # flake8-bugbear
     "BLE",  # flake8-blind-except
     "A",    # flake8-builtins
-    "C90",  # mccabe complexity
     "SIM",  # flake8-simplify
     "TC",   # flake8-type-checking
     "FAST", # fastapi best practices
@@ -156,9 +151,11 @@ known-first-party = ["certmesh"]
 # ---------------------------------------------------------------------------
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-v --tb=short --strict-markers -m 'not integration'"
+addopts = "--strict-markers --strict-config"
+xfail_strict = true
+filterwarnings = ["error"]
 markers = [
-    "integration: integration tests requiring external services (deselect with '-m not integration')",
+    "integration: talks to a local Vault, Pebble or Helm binary and skips without it",
 ]
 
 # ---------------------------------------------------------------------------
@@ -166,8 +163,22 @@ markers = [
 # ---------------------------------------------------------------------------
 [tool.coverage.run]
 source = ["certmesh"]
-omit = ["tests/*"]
+branch = true
 
 [tool.coverage.report]
 show_missing = true
-fail_under = 80
+skip_covered = true
+fail_under = 90
+exclude_also = ["if TYPE_CHECKING:", "raise AssertionError"]
+
+# ---------------------------------------------------------------------------
+# mypy
+# ---------------------------------------------------------------------------
+[tool.mypy]
+strict = true
+packages = ["certmesh"]
+plugins = ["pydantic.mypy"]
+
+[[tool.mypy.overrides]]
+module = ["boto3.*", "botocore.*"]
+ignore_missing_imports = true

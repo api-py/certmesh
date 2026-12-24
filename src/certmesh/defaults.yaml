@@ -1,0 +1,212 @@
+# Every setting certmesh knows, with its default.
+#
+# Override in your own YAML file (--config, CM_CONFIG_FILE) or through the
+# environment. The variable name is CM_ followed by the path in capitals:
+# vault.tls_verify becomes CM_VAULT_TLS_VERIFY. Lists are comma separated.
+# Secrets are never read from this file.
+
+providers:
+  # Providers this installation may use: digicert, venafi, vault-pki, acm,
+  # acm-pca, acme.
+  enabled: []
+
+resilience:
+  # Attempts per request, the first one included.
+  max_attempts: 4
+  # Backoff grows from the base to the maximum with full jitter.
+  backoff_base_seconds: 1.0
+  backoff_max_seconds: 30.0
+  # Total time one operation may take, retries included.
+  operation_deadline_seconds: 120.0
+  # Consecutive transient failures that open the breaker of an upstream.
+  breaker_failure_threshold: 5
+  # Pause before one trial request is let through.
+  breaker_recovery_seconds: 60.0
+  # Requests that may be under way to one upstream at the same time. A slow
+  # upstream therefore cannot take every worker away from the others.
+  max_concurrent_requests: 10
+
+http:
+  connect_timeout_seconds: 5.0
+  read_timeout_seconds: 30.0
+
+issuance:
+  # rsa-2048, rsa-3072, rsa-4096, ec-p256 or ec-p384.
+  key_type: rsa-2048
+  # Pause between checks while the authority works on a request.
+  poll_interval_seconds: 10.0
+  # Give up waiting after this time. The request stays recorded and
+  # "certmesh resume" picks it up.
+  max_wait_seconds: 900.0
+  subject:
+    organisation: ""
+    organisational_unit: ""
+    locality: ""
+    state: ""
+    country: ""
+
+renewal:
+  # Renew when this fraction of the lifetime remains.
+  remaining_fraction: 0.3333
+  # A fixed threshold in days. When set it replaces the fraction.
+  before_expiry_days: null
+  # managed: certificates this installation issued.
+  # discovered: every certificate the provider lists.
+  scope: managed
+  # Upper limit of renewals per run.
+  max_per_run: 50
+  # A failed certificate is left alone for this long.
+  retry_after_seconds: 3600
+  # Total time a run may take. It is also the lifetime of the run lease.
+  run_deadline_seconds: 3300
+  # Prometheus Pushgateway address. Empty disables the push.
+  pushgateway_url: ""
+  pushgateway_instance: default
+
+state:
+  # Where pending requests, inventory and the lease live: filesystem, vault or
+  # secrets_manager. Pending requests contain private keys. In a container
+  # choose vault, secrets_manager or a persistent volume.
+  backend: filesystem
+  filesystem_path: ~/.local/state/certmesh
+  vault_path: certmesh/state
+  secrets_manager_prefix: certmesh/state
+  # Finished API requests are removed by "certmesh renew" after this time.
+  request_retention_days: 30
+
+output:
+  # One or more of filesystem, vault, secrets_manager.
+  destinations: [filesystem]
+  # all: every destination must succeed. any: one is enough.
+  success_policy: all
+  filesystem_path: ./certificates
+  # Superseded versions kept on disk next to the current one.
+  filesystem_keep_versions: 2
+  vault_path: certmesh/certificates
+  secrets_manager_prefix: certmesh/certificates
+
+vault:
+  url: ""
+  # Vault Enterprise namespace.
+  namespace: ""
+  tls_verify: true
+  ca_bundle: ""
+  # token, approle, ldap, kubernetes or aws_iam.
+  auth_method: approle
+  auth_mount: ""
+  # Role for kubernetes and aws_iam.
+  auth_role: ""
+  # Value of the X-Vault-AWS-IAM-Server-ID header, when the server wants one.
+  aws_iam_server_id: ""
+  kubernetes_token_path: /var/run/secrets/kubernetes.io/serviceaccount/token
+  kv_mount: secret
+  kv_version: 2
+
+digicert:
+  base_url: https://www.digicert.com/services/v2
+  tls_verify: true
+  ca_bundle: ""
+  # Read the API key from this KV path when CM_DIGICERT_API_KEY is not set.
+  api_key_vault_path: ""
+  # Product to order, for example ssl_basic. Required to place an order.
+  product: ""
+  organisation_id: null
+  # Public certificates are limited to 200 days since 15 March 2026.
+  validity_days: 199
+  signature_hash: sha256
+  payment_method: balance
+  skip_approval: true
+
+venafi:
+  base_url: ""
+  tls_verify: true
+  ca_bundle: ""
+  client_id: certmesh
+  scope: "certificate:discover,manage,revoke"
+  # Read username and password from this KV path when the variables are not set.
+  credentials_vault_path: ""
+  # Trust Protection Platform can take a minute to answer, so it has its own
+  # limits instead of those in http and resilience.
+  read_timeout_seconds: 120.0
+  operation_deadline_seconds: 600.0
+  # Policy folder for new certificates, for example \VED\Policy\Web.
+  policy_dn: ""
+  # Approve workflow tickets of requests made by certmesh.
+  approve_tickets: false
+  approval_reason: Automated issuance by certmesh
+
+vault_pki:
+  mount: pki
+  role: ""
+  ttl: 720h
+
+aws:
+  # Empty uses the standard AWS configuration chain.
+  region: ""
+
+acm:
+  key_algorithm: RSA_2048
+  validation_method: DNS
+  # Hosted zone for validation records. Empty leaves DNS to you.
+  hosted_zone_id: ""
+
+acm_pca:
+  ca_arn: ""
+  signing_algorithm: SHA256WITHRSA
+  validity_days: 90
+  template_arn: ""
+
+acme:
+  directory_url: https://acme-v02.api.letsencrypt.org/directory
+  ca_bundle: ""
+  contact_email: ""
+  terms_accepted: false
+  # http-01 writes files below webroot. dns-01 writes Route 53 records.
+  challenge: http-01
+  webroot: ""
+  hosted_zone_id: ""
+  # Wait after publishing a DNS record.
+  dns_propagation_seconds: 30.0
+
+remote:
+  # Address of a certmesh API, or k8s://namespace/service:port.
+  url: ""
+  # The API waits for its own upstreams while it lists certificates.
+  read_timeout_seconds: 150.0
+  ca_bundle: ""
+
+api:
+  host: 127.0.0.1
+  port: 8080
+  metrics_port: 9090
+  max_body_bytes: 65536
+  # Requests worked on in the background at the same time. The rest wait for the
+  # next question about them, so a slow authority cannot occupy every thread.
+  background_requests: 16
+  # Time for open requests to finish after a stop signal.
+  shutdown_seconds: 25
+  # Expose the interactive OpenAPI pages.
+  docs_enabled: false
+  readiness_interval_seconds: 30.0
+  auth:
+    # Switching this off is accepted on a loopback address only.
+    enabled: true
+    issuer: ""
+    audience: ""
+    # Claim that carries the scopes: scope, scp or roles.
+    scope_claim: scope
+    read_scope: certmesh.read
+    write_scope: certmesh.write
+    admin_scope: certmesh.admin
+    keys_ttl_seconds: 300.0
+    # Keep using known keys for this long while the identity provider is down.
+    keys_max_stale_seconds: 3600.0
+
+mcp:
+  # Offer tools that create or revoke certificates.
+  allow_changes: false
+
+logging:
+  level: INFO
+  # json or text.
+  format: text

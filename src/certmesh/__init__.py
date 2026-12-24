@@ -1,43 +1,67 @@
-"""
-certmesh
-========
+"""certmesh issues, delivers, renews and revokes TLS certificates.
 
-Automated TLS certificate lifecycle client for DigiCert CertCentral,
-Venafi Trust Protection Platform, HashiCorp Vault PKI, and AWS ACM.
+Embedding it takes three lines::
 
-Install
--------
-::
+    from certmesh import IssueRequest, issue, open_app
 
-    pip install certmesh
-
-CLI entry point
----------------
-::
-
-    certmesh --help
-    certmesh digicert list
-    certmesh vault-pki issue --cn myservice.example.com
-    certmesh acm request --cn myapp.example.com
-    certmesh config show
-
-Supported providers
--------------------
-* DigiCert CertCentral (order, list, search, download)
-* Venafi TPP (renew, list, search, download)
-* HashiCorp Vault PKI (issue, sign)
-* AWS ACM (request public certs, export, private CA issue)
+    app = open_app()
+    issued = issue(app, "vault-pki", IssueRequest("api.example.com"))
 """
 
+from __future__ import annotations
+
+from importlib import import_module
 from importlib.metadata import PackageNotFoundError, version
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from certmesh.app import App, open_app
+    from certmesh.config import Settings, load_settings
+    from certmesh.errors import CertmeshError
+    from certmesh.models import Bundle, Certificate, CertificateQuery, IssueRequest
+    from certmesh.renewal import Report, inventory, issue, renew
 
 try:
     __version__ = version("certmesh")
 except PackageNotFoundError:  # running from a source tree that is not installed
     __version__ = "0.0.0"
 
-JsonDict = dict[str, Any]
-"""Alias for JSON-compatible dictionaries used throughout certmesh."""
+__all__ = [
+    "App",
+    "Bundle",
+    "Certificate",
+    "CertificateQuery",
+    "CertmeshError",
+    "IssueRequest",
+    "Report",
+    "Settings",
+    "__version__",
+    "inventory",
+    "issue",
+    "load_settings",
+    "open_app",
+    "renew",
+]
 
-__all__ = ["JsonDict", "__version__"]
+_HOME = {
+    "App": "app",
+    "open_app": "app",
+    "Settings": "config",
+    "load_settings": "config",
+    "CertmeshError": "errors",
+    "Bundle": "models",
+    "Certificate": "models",
+    "CertificateQuery": "models",
+    "IssueRequest": "models",
+    "Report": "renewal",
+    "inventory": "renewal",
+    "issue": "renewal",
+    "renew": "renewal",
+}
+
+
+def __getattr__(name: str) -> Any:
+    """Load the public names on first use (PEP 562)."""
+    if name not in _HOME:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    return getattr(import_module(f"certmesh.{_HOME[name]}"), name)
