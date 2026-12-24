@@ -22,8 +22,6 @@ DATA_BASES = {"Exception", "Protocol", "Section", "BaseModel", "IntEnum"}
 
 @pytest.fixture
 def logged():
-    root = logging.getLogger()
-    before = (root.handlers[:], root.level, logging.getLogger("certmesh").level)
     stream = io.StringIO()
 
     def configure(tmp_path, kind: str) -> io.StringIO:
@@ -31,10 +29,7 @@ def logged():
         configure_logging(settings, stream)
         return stream
 
-    yield configure
-    root.handlers[:] = before[0]
-    root.setLevel(before[1])
-    logging.getLogger("certmesh").setLevel(before[2])
+    return configure
 
 
 def test_json_logs_carry_fields_and_no_secrets(tmp_path, logged):
