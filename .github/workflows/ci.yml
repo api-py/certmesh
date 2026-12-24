@@ -198,7 +198,7 @@ jobs:
           password: ${{ github.token }}
       - name: Name the image in lower case
         id: image
-        run: echo "tag=ghcr.io/${GITHUB_REPOSITORY,,}:${VERSION}" >> "$GITHUB_OUTPUT"
+        run: echo "name=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
@@ -206,7 +206,9 @@ jobs:
           push: true
           provenance: mode=max
           sbom: true
-          tags: ${{ steps.image.outputs.tag }}
+          tags: |
+            ${{ steps.image.outputs.name }}:${{ env.VERSION }}
+            ${{ steps.image.outputs.name }}:latest
 
   release-github:
     name: Release, tag and notes
