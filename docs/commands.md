@@ -280,10 +280,13 @@ Usage: certmesh renew [OPTIONS]
   Finish open requests and renew every certificate that is due.
 
 Options:
-  --name TEXT  Only this certificate. Repeat for more.
-  --force      Renew even if it is not due.
-  --dry-run    Only report. Exit code 8 means there is work.
-  -h, --help   Show this message and exit.
+  --name TEXT                     Only this certificate. Repeat for more.
+  --provider [digicert|venafi|vault-pki|acm|acm-pca|acme]
+                                  Only this provider. Repeat for more. Runs for different
+                                  providers may overlap.
+  --force                         Renew even if it is not due.
+  --dry-run                       Only report. Exit code 8 means there is work.
+  -h, --help                      Show this message and exit.
 ```
 
 ## certmesh resume

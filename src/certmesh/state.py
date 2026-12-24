@@ -211,22 +211,24 @@ def secrets_manager_store(call: AwsCall, base: str) -> Store:
 
 
 @contextmanager
-def lease(store: Store, now: Callable[[], datetime], seconds: float) -> Iterator[None]:
+def lease(
+    store: Store, now: Callable[[], datetime], seconds: float, key: str = LEASE_KEY
+) -> Iterator[None]:
     """Hold the only permission to renew. It expires by itself after a crash."""
     holder = str(uuid4())
-    current = store.read(LEASE_KEY)
+    current = store.read(key)
     if current and datetime.fromisoformat(current[0]["expires_at"]) > now():
         raise ConflictError(
-            f"another renewal run holds the lease until {current[0]['expires_at']}"
+            f"another renewal run holds the lease {key} until {current[0]['expires_at']}"
         )
     record = {"holder": holder, "expires_at": (now() + timedelta(seconds=seconds)).isoformat()}
-    version = store.write(LEASE_KEY, record, current[1] if current else None)
+    version = store.write(key, record, current[1] if current else None)
     try:
         yield
     finally:
         released = {"holder": "", "expires_at": datetime.min.replace(tzinfo=UTC).isoformat()}
         try:
-            store.write(LEASE_KEY, released, version)
+            store.write(key, released, version)
         except CertmeshError as exc:  # it expires anyway, and the work is done
             logger.warning("lease not released", extra={"reason": str(exc)})
 

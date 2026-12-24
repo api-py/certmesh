@@ -44,12 +44,15 @@ def _label(value: str) -> str:
 
 
 def push(settings: Settings, report: Report, upstream: Upstream) -> None:
-    """Replace the metrics of this installation."""
+    """Replace the metrics of this installation, or of its run for certain providers."""
     section = settings.renewal
     send = make_send(requests.Session(), upstream, section.pushgateway_url, settings.http)
+    group = f"/metrics/job/certmesh/instance/{quote(section.pushgateway_instance, safe='')}"
+    if report.providers:
+        group += f"/run/{'+'.join(report.providers)}"
     send(
         "PUT",
-        f"/metrics/job/certmesh/instance/{quote(section.pushgateway_instance, safe='')}",
+        group,
         data=render(report),
         headers={"Content-Type": "text/plain; version=0.0.4"},
         idempotent=True,

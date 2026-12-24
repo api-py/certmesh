@@ -275,15 +275,28 @@ def revoke(
 
 @cli.command("renew")
 @click.option("--name", "names", multiple=True, help="Only this certificate. Repeat for more.")
+@click.option(
+    "--provider",
+    "providers",
+    multiple=True,
+    type=PROVIDERS,
+    help="Only this provider. Repeat for more. Runs for different providers may overlap.",
+)
 @click.option("--force", is_flag=True, help="Renew even if it is not due.")
 @click.option("--dry-run", is_flag=True, help="Only report. Exit code 8 means there is work.")
 @click.pass_context
-def renew_command(ctx: click.Context, names: tuple[str, ...], force: bool, dry_run: bool) -> int:
+def renew_command(
+    ctx: click.Context,
+    names: tuple[str, ...],
+    providers: tuple[str, ...],
+    force: bool,
+    dry_run: bool,
+) -> int:
     """Finish open requests and renew every certificate that is due."""
     if force and not names:
         raise click.UsageError("--force needs at least one --name.")
     app = _app(ctx)
-    report = renew(app, dry_run=dry_run, only=names, force=force)
+    report = renew(app, dry_run=dry_run, only=names, providers=providers, force=force)
     _show(ctx, report.items, ("name", "provider", "outcome", "not_after", "message"))
     if app.settings.renewal.pushgateway_url and not dry_run:
         _push(app, report)
