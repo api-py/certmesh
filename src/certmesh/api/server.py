@@ -53,6 +53,9 @@ BREAKER_VALUES = {"closed": 0, "half_open": 1, "open": 2}
 MAX_LISTED = 5000
 
 
+PRINTABLE = r"^[^\x00-\x1f\x7f]+$"
+
+
 class NewRequest(BaseModel):
     """A signing request for one provider."""
 
@@ -83,7 +86,7 @@ class Revocation(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     provider: ProviderName
-    certificate_id: Annotated[str, Field(min_length=1, max_length=2048)]
+    certificate_id: Annotated[str, Field(max_length=2048, pattern=PRINTABLE)]
     reason: RevocationReason = "unspecified"
     comment: Annotated[str, Field(max_length=250)] = ""
 
