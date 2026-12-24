@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 480" width="1200" height="480" role="img" aria-label="How a certificate is issued" font-family="Inter, &#x27;Segoe UI&#x27;, Helvetica, Arial, sans-serif">
+<title>How a certificate is issued</title>
+<desc>Every step can be interrupted. The lower row shows what the next run does</desc>
+<defs><marker id="head" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="#64748b"/></marker></defs>
+<rect width="1200" height="480" rx="14" fill="#ffffff"/>
+<text x="40" y="48" font-size="24" font-weight="700" fill="#1f2937" text-anchor="start">How a certificate is issued</text>
+<text x="40" y="74" font-size="15" font-weight="400" fill="#4b5563" text-anchor="start">Every step can be interrupted. The lower row shows what the next run does</text>
+<rect x="40" y="110" width="200" height="120" rx="10" fill="#e0e7ff" stroke="#4f46e5" stroke-width="1.5"/>
+<text x="140" y="157" font-size="16" font-weight="600" fill="#1f2937" text-anchor="middle">1  Check</text>
+<text x="140" y="178" font-size="13" font-weight="400" fill="#4b5563" text-anchor="middle">Settings valid,</text>
+<text x="140" y="197" font-size="13" font-weight="400" fill="#4b5563" text-anchor="middle">destinations writable</text>
+<rect x="268" y="110" width="200" height="120" rx="10" fill="#f3e8ff" stroke="#9333ea" stroke-width="1.5"/>
+<text x="368" y="157" font-size="16" font-weight="600" fill="#1f2937" text-anchor="middle">2  Store the key</text>
+<text x="368" y="178" font-size="13" font-weight="400" fill="#4b5563" text-anchor="middle">Key and request</text>
+<text x="368" y="197" font-size="13" font-weight="400" fill="#4b5563" text-anchor="middle">saved as pending</text>
+<rect x="496" y="110" width="200" height="120" rx="10" fill="#fef3c7" stroke="#d97706" stroke-width="1.5"/>
+<text x="596" y="157" font-size="16" font-weight="600" fill="#1f2937" text-anchor="middle">3  Order once</text>
+<text x="596" y="178" font-size="13" font-weight="400" fill="#4b5563" text-anchor="middle">Never repeated when</text>
+<text x="596" y="197" font-size="13" font-weight="400" fill="#4b5563" text-anchor="middle">the answer is lost</text>
+<rect x="724" y="110" width="200" height="120" rx="10" fill="#dcfce7" stroke="#16a34a" stroke-width="1.5"/>
+<text x="824" y="157" font-size="16" font-weight="600" fill="#1f2937" text-anchor="middle">4  Verify</text>
+<text x="824" y="178" font-size="13" font-weight="400" fill="#4b5563" text-anchor="middle">Certificate must match</text>
+<text x="824" y="197" font-size="13" font-weight="400" fill="#4b5563" text-anchor="middle">the stored key</text>
+<rect x="952" y="110" width="200" height="120" rx="10" fill="#f3e8ff" stroke="#9333ea" stroke-width="1.5"/>
+<text x="1052" y="157" font-size="16" font-weight="600" fill="#1f2937" text-anchor="middle">5  Deliver</text>
+<text x="1052" y="178" font-size="13" font-weight="400" fill="#4b5563" text-anchor="middle">Written beside the old</text>
+<text x="1052" y="197" font-size="13" font-weight="400" fill="#4b5563" text-anchor="middle">version, then switched</text>
+<rect x="40" y="300" width="200" height="130" rx="10" fill="#ffffff" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="5 4"/>
+<text x="140" y="352" font-size="16" font-weight="600" fill="#1f2937" text-anchor="middle">Stopped after this?</text>
+<text x="140" y="373" font-size="13" font-weight="400" fill="#4b5563" text-anchor="middle">Nothing was ordered.</text>
+<text x="140" y="392" font-size="13" font-weight="400" fill="#4b5563" text-anchor="middle">Run it again.</text>
+<rect x="268" y="300" width="200" height="130" rx="10" fill="#ffffff" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="5 4"/>
+<text x="368" y="342.5" font-size="16" font-weight="600" fill="#1f2937" text-anchor="middle">Stopped after this?</text>
+<text x="368" y="363.5" font-size="13" font-weight="400" fill="#4b5563" text-anchor="middle">Look the request up.</text>
+<text x="368" y="382.5" font-size="13" font-weight="400" fill="#4b5563" text-anchor="middle">Order only if it is</text>
+<text x="368" y="401.5" font-size="13" font-weight="400" fill="#4b5563" text-anchor="middle">not there.</text>
+<rect x="496" y="300" width="200" height="130" rx="10" fill="#ffffff" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="5 4"/>
+<text x="596" y="352" font-size="16" font-weight="600" fill="#1f2937" text-anchor="middle">Stopped after this?</text>
+<text x="596" y="373" font-size="13" font-weight="400" fill="#4b5563" text-anchor="middle">The order is known.</text>
+<text x="596" y="392" font-size="13" font-weight="400" fill="#4b5563" text-anchor="middle">Keep waiting for it.</text>
+<rect x="724" y="300" width="200" height="130" rx="10" fill="#ffffff" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="5 4"/>
+<text x="824" y="352" font-size="16" font-weight="600" fill="#1f2937" text-anchor="middle">Stopped after this?</text>
+<text x="824" y="373" font-size="13" font-weight="400" fill="#4b5563" text-anchor="middle">Certificate is stored.</text>
+<text x="824" y="392" font-size="13" font-weight="400" fill="#4b5563" text-anchor="middle">Deliver it again.</text>
+<rect x="952" y="300" width="200" height="130" rx="10" fill="#ffffff" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="5 4"/>
+<text x="1052" y="352" font-size="16" font-weight="600" fill="#1f2937" text-anchor="middle">Stopped after this?</text>
+<text x="1052" y="373" font-size="13" font-weight="400" fill="#4b5563" text-anchor="middle">Old or new version,</text>
+<text x="1052" y="392" font-size="13" font-weight="400" fill="#4b5563" text-anchor="middle">never a mixture.</text>
+<polyline points="240,170 268,170" fill="none" stroke="#64748b" stroke-width="2" marker-end="url(#head)"/>
+<polyline points="468,170 496,170" fill="none" stroke="#64748b" stroke-width="2" marker-end="url(#head)"/>
+<polyline points="696,170 724,170" fill="none" stroke="#64748b" stroke-width="2" marker-end="url(#head)"/>
+<polyline points="924,170 952,170" fill="none" stroke="#64748b" stroke-width="2" marker-end="url(#head)"/>
+<polyline points="140,230 140,300" fill="none" stroke="#64748b" stroke-width="2" stroke-dasharray="5 4" marker-end="url(#head)"/>
+<polyline points="368,230 368,300" fill="none" stroke="#64748b" stroke-width="2" stroke-dasharray="5 4" marker-end="url(#head)"/>
+<polyline points="596,230 596,300" fill="none" stroke="#64748b" stroke-width="2" stroke-dasharray="5 4" marker-end="url(#head)"/>
+<polyline points="824,230 824,300" fill="none" stroke="#64748b" stroke-width="2" stroke-dasharray="5 4" marker-end="url(#head)"/>
+<polyline points="1052,230 1052,300" fill="none" stroke="#64748b" stroke-width="2" stroke-dasharray="5 4" marker-end="url(#head)"/>
+</svg>

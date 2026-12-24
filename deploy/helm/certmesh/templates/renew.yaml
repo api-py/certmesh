@@ -1,0 +1,25 @@
+{{- if .Values.renew.enabled }}
+{{- with .Values.renew }}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ include "certmesh.fullname" $ }}-renew
+  labels:
+    {{- include "certmesh.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: renew
+spec:
+  schedule: {{ .schedule | quote }}
+  timeZone: {{ .timeZone | quote }}
+  suspend: {{ .suspend }}
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: {{ .successfulJobsHistoryLimit }}
+  failedJobsHistoryLimit: {{ .failedJobsHistoryLimit }}
+  jobTemplate:
+    spec:
+      backoffLimit: {{ .backoffLimit }}
+      activeDeadlineSeconds: {{ .activeDeadlineSeconds }}
+      template:
+        {{- include "certmesh.pod" (dict "root" $ "component" "renew" "args" (list "renew") "resources" .resources "restartPolicy" "Never" "gracePeriod" 60) | nindent 8 }}
+{{- end }}
+{{- end }}
