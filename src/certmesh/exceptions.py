@@ -80,7 +80,25 @@ class DigiCertAuthenticationError(DigiCertError):
 
 
 class DigiCertRateLimitError(DigiCertError):
-    """Raised when the DigiCert API rate limit is exceeded (HTTP 429)."""
+    """Raised when the DigiCert API rate limit is exceeded (HTTP 429).
+
+    DigiCert enforces 1 000 req/3 min and 100 req/5 s but does **not**
+    return ``Retry-After`` headers.  The ``retry_after`` attribute carries
+    a fixed default backoff (``"60"`` seconds) rather than a parsed header.
+    """
+
+    def __init__(self, message: str, retry_after: str = "60") -> None:
+        super().__init__(message)
+        self.retry_after = retry_after
+
+    def retry_after_seconds(self) -> float | None:
+        """Return the backoff period in seconds (fixed 60s default)."""
+        if not self.retry_after:
+            return 60.0
+        try:
+            return float(self.retry_after)
+        except ValueError:
+            return 60.0
 
 
 class DigiCertAPIError(DigiCertError):
@@ -135,7 +153,14 @@ class VenafiAuthenticationError(VenafiError):
 
 
 class VenafiLDAPAuthError(VenafiError):
-    """Raised when Venafi TPP LDAP/legacy authentication fails."""
+    """Raised when Venafi TPP LDAP/legacy authentication fails.
+
+    .. deprecated:: TPP 22.3
+       The ``/vedsdk/authorize`` endpoint was removed in TPP 22.3.
+       This exception is retained for pre-22.3 deployments using legacy
+       API-key authentication.  TPP 22.3+ returns HTTP 401 with
+       "API keys are deprecated".
+    """
 
 
 class VenafiAPIError(VenafiError):
@@ -224,3 +249,62 @@ class PKCS12ParseError(CertificateError):
 
 class CertificateExportError(CertificateError):
     """Raised when writing certificate or key material to a destination fails."""
+
+
+class CertificateValidationError(CertificateError):
+    """Raised when certificate validation fails (chain, key match, expiry)."""
+
+
+# =============================================================================
+# AWS Secrets Manager
+# =============================================================================
+
+
+class SecretsManagerError(CertMeshError):
+    """Base exception for AWS Secrets Manager operations."""
+
+
+class SecretsManagerWriteError(SecretsManagerError):
+    """Raised when writing a secret to AWS Secrets Manager fails."""
+
+
+class SecretsManagerReadError(SecretsManagerError):
+    """Raised when reading a secret from AWS Secrets Manager fails."""
+
+
+# =============================================================================
+# Let's Encrypt / ACME
+# =============================================================================
+
+
+class LetsEncryptError(CertMeshError):
+    """Base exception for Let's Encrypt / ACME operations."""
+
+
+class LetsEncryptRegistrationError(LetsEncryptError):
+    """Failed to register or retrieve an ACME account."""
+
+
+class LetsEncryptChallengeError(LetsEncryptError):
+    """Challenge validation failed."""
+
+
+class LetsEncryptOrderError(LetsEncryptError):
+    """Certificate order failed."""
+
+
+class LetsEncryptRateLimitError(LetsEncryptError):
+    """ACME rate limit hit."""
+
+
+# =============================================================================
+# Remote management
+# =============================================================================
+
+
+class RemoteConnectionError(CertMeshError):
+    """Raised when the CLI cannot reach the remote certmesh API."""
+
+
+class VersionMismatchError(CertMeshError):
+    """Raised when CLI and remote API versions are incompatible."""

@@ -29,4 +29,18 @@ Supported providers
 * AWS ACM (request public certs, export, private CA issue)
 """
 
-__version__ = "3.0.0"
+from importlib.metadata import PackageNotFoundError, version
+from typing import Any
+
+try:
+    __version__ = version("certmesh")
+except PackageNotFoundError:
+    try:
+        from certmesh._version import __version__  # type: ignore[no-redef]
+    except ImportError:
+        __version__ = "0.0.0.dev0"
+
+JsonDict = dict[str, Any]
+"""Alias for JSON-compatible dictionaries used throughout certmesh."""
+
+__all__ = ["JsonDict", "__version__"]

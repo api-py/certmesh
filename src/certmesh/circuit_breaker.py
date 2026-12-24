@@ -25,6 +25,7 @@ import logging
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, TypeVar
 
@@ -41,6 +42,106 @@ class _State(Enum):
     HALF_OPEN = "HALF_OPEN"
 
 
+@dataclass
+class _CircuitBreakerState:
+    """Mutable state container for a circuit breaker instance."""
+
+    circuit: _State = _State.CLOSED
+    failure_count: int = 0
+    last_failure_time: float | None = None
+    probe_in_flight: bool = False
+    lock: threading.Lock = field(default_factory=threading.Lock)
+
+
+def _on_success(state: _CircuitBreakerState, name: str) -> None:
+    """Record a successful call and transition to CLOSED."""
+    if state.circuit != _State.CLOSED:
+        logger.info(
+            "Circuit breaker probe succeeded, transitioning to CLOSED",
+            extra={"breaker_name": name, "previous_state": state.circuit.value},
+        )
+    state.circuit = _State.CLOSED
+    state.failure_count = 0
+    state.probe_in_flight = False
+
+
+def _on_failure(
+    state: _CircuitBreakerState,
+    name: str,
+    failure_threshold: int,
+) -> None:
+    """Record a failed call and potentially transition to OPEN."""
+    state.probe_in_flight = False
+    state.failure_count += 1
+    state.last_failure_time = time.monotonic()
+
+    if state.failure_count >= failure_threshold:
+        previous = state.circuit
+        state.circuit = _State.OPEN
+        if previous != _State.OPEN:
+            logger.warning(
+                "Circuit breaker opened after consecutive failures",
+                extra={"breaker_name": name, "failure_count": state.failure_count},
+            )
+    else:
+        logger.debug(
+            "Circuit breaker failure recorded",
+            extra={
+                "breaker_name": name,
+                "failure_count": state.failure_count,
+                "failure_threshold": failure_threshold,
+            },
+        )
+
+
+def _handle_open_state(
+    state: _CircuitBreakerState,
+    name: str,
+    recovery_timeout_seconds: float,
+) -> _State:
+    """Handle OPEN state: transition to HALF_OPEN or raise."""
+    elapsed: float = time.monotonic() - state.last_failure_time  # type: ignore[operator]
+    if elapsed >= recovery_timeout_seconds:
+        state.circuit = _State.HALF_OPEN
+        logger.info(
+            "Circuit breaker recovery timeout elapsed, transitioning OPEN to HALF_OPEN",
+            extra={"breaker_name": name},
+        )
+        return _State.HALF_OPEN
+
+    remaining: float = recovery_timeout_seconds - elapsed
+    raise CircuitBreakerOpenError(
+        f"Circuit breaker '{name}' is OPEN. Next probe allowed in {remaining:.1f}s."
+    )
+
+
+def _handle_half_open_state(state: _CircuitBreakerState, name: str) -> bool:
+    """Handle HALF_OPEN state: guard against concurrent probes."""
+    if state.probe_in_flight:
+        raise CircuitBreakerOpenError(
+            f"Circuit breaker '{name}' is HALF_OPEN. A probe is already in flight."
+        )
+    state.probe_in_flight = True
+    logger.debug("Circuit breaker allowing HALF_OPEN probe call", extra={"breaker_name": name})
+    return True
+
+
+def _check_and_maybe_advance(
+    state: _CircuitBreakerState,
+    name: str,
+    recovery_timeout_seconds: float,
+) -> bool:
+    """Check state and advance if needed. Returns True if this call is a HALF_OPEN probe."""
+    circuit = state.circuit
+    if circuit == _State.OPEN:
+        circuit = _handle_open_state(state, name, recovery_timeout_seconds)
+
+    if circuit == _State.HALF_OPEN:
+        return _handle_half_open_state(state, name)
+
+    return False
+
+
 def create_circuit_breaker(
     *,
     failure_threshold: int,
@@ -53,85 +154,39 @@ def create_circuit_breaker(
     if recovery_timeout_seconds <= 0:
         raise ValueError("recovery_timeout_seconds must be > 0.")
 
-    _state: dict[str, Any] = {
-        "circuit": _State.CLOSED,
-        "failure_count": 0,
-        "last_failure_time": None,
-    }
-    _lock = threading.Lock()
-
-    def _on_success() -> None:
-        if _state["circuit"] != _State.CLOSED:
-            logger.info(
-                "Circuit breaker '%s': probe succeeded — transitioning %s -> CLOSED.",
-                name,
-                _state["circuit"].value,
-            )
-        _state["circuit"] = _State.CLOSED
-        _state["failure_count"] = 0
-
-    def _on_failure() -> None:
-        _state["failure_count"] += 1
-        _state["last_failure_time"] = time.monotonic()
-
-        if _state["failure_count"] >= failure_threshold:
-            previous = _state["circuit"]
-            _state["circuit"] = _State.OPEN
-            if previous != _State.OPEN:
-                logger.warning(
-                    "Circuit breaker '%s': opened after %d consecutive failures.",
-                    name,
-                    _state["failure_count"],
-                )
-        else:
-            logger.debug(
-                "Circuit breaker '%s': failure %d/%d recorded.",
-                name,
-                _state["failure_count"],
-                failure_threshold,
-            )
-
-    def _check_and_maybe_advance() -> None:
-        circuit = _state["circuit"]
-        if circuit == _State.OPEN:
-            elapsed: float = time.monotonic() - _state["last_failure_time"]
-            remaining: float = recovery_timeout_seconds - elapsed
-            if elapsed >= recovery_timeout_seconds:
-                _state["circuit"] = _State.HALF_OPEN
-                logger.info(
-                    "Circuit breaker '%s': recovery timeout elapsed — "
-                    "transitioning OPEN -> HALF_OPEN.",
-                    name,
-                )
-            else:
-                raise CircuitBreakerOpenError(
-                    f"Circuit breaker '{name}' is OPEN. Next probe allowed in {remaining:.1f}s."
-                )
-        elif circuit == _State.HALF_OPEN:
-            logger.debug("Circuit breaker '%s': allowing HALF_OPEN probe call.", name)
+    state = _CircuitBreakerState()
 
     def decorator(func: Callable[..., Any]) -> Callable[..., Any]:
         def wrapper(*args: Any, **kwargs: Any) -> Any:
-            with _lock:
-                _check_and_maybe_advance()
+            with state.lock:
+                is_probe = _check_and_maybe_advance(state, name, recovery_timeout_seconds)
 
             try:
                 result = func(*args, **kwargs)
             except CircuitBreakerOpenError:
                 raise
             except Exception as exc:
-                with _lock:
-                    _on_failure()
+                with state.lock:
+                    _on_failure(state, name, failure_threshold)
                 logger.debug(
-                    "Circuit breaker '%s': recorded failure — %s: %s",
-                    name,
-                    type(exc).__name__,
-                    exc,
+                    "Circuit breaker recorded failure",
+                    extra={
+                        "breaker_name": name,
+                        "exception_type": type(exc).__name__,
+                        "exception_message": str(exc),
+                    },
                 )
                 raise
+            except BaseException:
+                # Ensure probe_in_flight is cleared for non-Exception base exceptions
+                # (e.g. KeyboardInterrupt, SystemExit) so the circuit can recover.
+                if is_probe:
+                    with state.lock:
+                        state.probe_in_flight = False
+                raise
             else:
-                with _lock:
-                    _on_success()
+                with state.lock:
+                    _on_success(state, name)
                 return result
 
         wrapper.__name__ = getattr(func, "__name__", "wrapped")

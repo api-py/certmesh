@@ -2,26 +2,52 @@
 certmesh.venafi_client
 =======================
 
-Venafi Trust Protection Platform (TPP) API client for the full certificate
-lifecycle: authenticate, renew, list, search, describe, revoke, and request.
+Venafi Trust Protection Platform (TPP) / CyberArk Trust Protection Foundation
+client for the full certificate lifecycle: authenticate, renew, list, search,
+describe, revoke, and request.
 
-Two authentication paths are supported:
+Supported API versions
+~~~~~~~~~~~~~~~~~~~~~~
+* **v23 (SDK 23.x)** and **v25.3 (SDK 25.3)** — certificate lifecycle
+  endpoints on ``/vedsdk/`` are structurally identical across both versions.
+  v25.3 adds ``SidExtensionIdentity`` and ``SidExtensionValue`` fields to
+  certificate requests.
 
-* **OAuth2 password-grant** (``vedauth/authorize/oauth``) -- returns a Bearer
-  token used in ``Authorization`` headers.
-* **Legacy LDAP / VEdSDK** (``vedsdk/authorize``) -- returns an API key used in
-  ``X-Venafi-Api-Key`` headers.
+Authentication
+~~~~~~~~~~~~~~
+* **OAuth 2.0 password-grant** (``/vedauth/authorize/oauth``) — returns a
+  Bearer token used in ``Authorization`` headers.  This is the **only**
+  authentication method on TPP 22.3+.
+* **Legacy LDAP / VEdSDK** (``/vedsdk/authorize``) — returns an API key
+  placed in ``X-Venafi-Api-Key`` headers.  **Deprecated in TPP 20.1 and
+  completely removed in TPP 22.3** (returns HTTP 401: "API keys are
+  deprecated").  Retained here for pre-22.3 deployments.
 
-Two download modes are supported:
-
-1. **Server-side key** -- Venafi holds the private key; the client retrieves a
+Download modes
+~~~~~~~~~~~~~~
+1. **Server-side key** — Venafi holds the private key; the client retrieves a
    PKCS#12 bundle and extracts the key locally.
-2. **Client-side CSR** -- The client generates a key pair, builds a CSR, submits
-   it to Venafi for signing, and downloads the signed certificate.
+2. **Client-side CSR** — The client generates a key pair and CSR, submits the
+   CSR to Venafi for signing, and downloads only the signed certificate.
+
+Rate limits and concurrency
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+TPP does **not** enforce traditional per-request rate limits (no HTTP 429
+responses).  It uses a configurable **session pool model**.  Always reuse
+OAuth tokens across requests until expiration.
+
+Field name case sensitivity
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+API method paths are case-insensitive, but request body field names are
+**case-sensitive** (``"ObjectDN"`` not ``"objectdn"``).
 
 References
 ----------
-* Venafi TPP API:  https://docs.venafi.com/Docs/current/TopNav/Content/SDK/WebSDK/API_reference.htm
+* Venafi TPP Web SDK:
+  https://docs.venafi.com/Docs/current/TopNav/Content/SDK/WebSDK/API_reference.htm
+* Auth SDK (OAuth 2.0):
+  https://docs.venafi.com/Docs/current/TopNav/Content/SDK/AuthSDK/r-SDKa-AUTH.php
+* Swagger explorer:  ``https://{tpp_host}/VEDSDK/swagger.aspx``
 """
 
 from __future__ import annotations
@@ -30,6 +56,7 @@ import base64
 import logging
 import os
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -42,6 +69,7 @@ from tenacity import (
     wait_exponential,
 )
 
+from certmesh import JsonDict
 from certmesh import certificate_utils as cu
 from certmesh import credentials as creds
 from certmesh.certificate_utils import CertificateBundle, SubjectInfo
@@ -59,10 +87,21 @@ from certmesh.exceptions import (
 
 logger = logging.getLogger(__name__)
 
-JsonDict = dict[str, Any]
+_CONTENT_TYPE_JSON = "application/json"
+
+# Maximum number of bytes from an error response body included in exception messages.
+_MAX_ERROR_BODY: int = 500
 
 # ---------------------------------------------------------------------------
 # Revocation reason codes (RFC 5280 CRLReason)
+#
+# Spec reference: POST /vedsdk/Certificates/Revoke — ``Reason`` field.
+#   0 = None (Unspecified)
+#   1 = User key compromised (KeyCompromise)
+#   2 = CA key compromised (CACompromise)
+#   3 = User changed affiliation (AffiliationChanged)
+#   4 = Certificate superseded (Superseded)
+#   5 = Original use no longer valid (CessationOfOperation)
 # ---------------------------------------------------------------------------
 
 REVOCATION_REASONS: dict[str, int] = {
@@ -122,11 +161,17 @@ class VenafiCertificateDetail:
 def _build_session(venafi_cfg: JsonDict) -> requests.Session:
     """Build a ``requests.Session`` pre-configured for Venafi TPP."""
     session = requests.Session()
-    session.verify = venafi_cfg.get("tls_verify", True)
+    tls_verify = venafi_cfg.get("tls_verify", True)
+    session.verify = tls_verify
+    if not tls_verify:
+        logger.warning(
+            "TLS certificate verification DISABLED for Venafi API — "
+            "this is insecure and should only be used for testing.",
+        )
     session.headers.update(
         {
-            "Content-Type": "application/json",
-            "Accept": "application/json",
+            "Content-Type": _CONTENT_TYPE_JSON,
+            "Accept": _CONTENT_TYPE_JSON,
         }
     )
     return session
@@ -161,8 +206,20 @@ def _authenticate_oauth(
 ) -> None:
     """Authenticate via the Venafi OAuth2 password-grant endpoint.
 
+    Spec reference: ``POST /vedauth/authorize/oauth``
+
+    Required request body fields per spec: ``client_id``, ``username``,
+    ``password``, ``scope``.  Optional: ``state`` (CSRF prevention).
+
     On success the session is updated with an ``Authorization: Bearer <token>``
-    header for all subsequent calls.
+    header for all subsequent calls.  The response also includes a
+    ``refresh_token`` for future token renewal via
+    ``POST /vedauth/authorize/token``.
+
+    .. note::
+       The ``grant_type`` field is **not** part of the Venafi VedAuth spec
+       and has been intentionally omitted.  VedAuth infers the grant type
+       from the endpoint path (``/authorize/oauth`` = password grant).
     """
     client_id: str = venafi_cfg.get("oauth_client_id", "certapi")
     scope: str = venafi_cfg.get("oauth_scope", "certificate:manage")
@@ -173,10 +230,9 @@ def _authenticate_oauth(
         "username": username,
         "password": password,
         "scope": scope,
-        "grant_type": "password",
     }
 
-    logger.debug("Venafi OAuth: requesting token from %s (client_id=%s).", url, client_id)
+    logger.debug("Venafi OAuth: requesting token.", extra={"url": url, "client_id": client_id})
 
     resp = session.post(url, json=payload, timeout=timeout)
 
@@ -193,13 +249,18 @@ def _authenticate_oauth(
             f"Venafi OAuth unexpected response: HTTP {resp.status_code} — {resp.text[:300]}"
         )
 
-    data: JsonDict = resp.json()
+    try:
+        data: JsonDict = resp.json()
+    except (ValueError, requests.exceptions.JSONDecodeError) as exc:
+        raise VenafiAuthenticationError(
+            f"Venafi OAuth response contained invalid JSON: {resp.text[:200]}"
+        ) from exc
     access_token: str = data.get("access_token", "")
     if not access_token:
         raise VenafiAuthenticationError("Venafi OAuth response did not contain an access_token.")
 
     session.headers["Authorization"] = f"Bearer {access_token}"
-    logger.info("Venafi: authenticated via OAuth (client_id=%s).", client_id)
+    logger.info("Venafi: authenticated via OAuth.", extra={"client_id": client_id})
 
 
 def _authenticate_ldap(
@@ -212,6 +273,14 @@ def _authenticate_ldap(
 ) -> None:
     """Authenticate via the Venafi legacy VEdSDK / LDAP endpoint.
 
+    Spec reference: ``POST /vedsdk/authorize/`` (pre-22.3 only)
+
+    .. deprecated:: TPP 22.3
+       The ``/vedsdk/authorize/`` endpoint was deprecated in TPP 20.1 and
+       **completely removed in TPP 22.3** (returns HTTP 401: "API keys are
+       deprecated").  This method is retained for pre-22.3 deployments.
+       For TPP 22.3+ use OAuth 2.0 via ``/vedauth/authorize/oauth``.
+
     On success the session is updated with an ``X-Venafi-Api-Key`` header for
     all subsequent calls.
     """
@@ -222,7 +291,12 @@ def _authenticate_ldap(
         "Password": password,
     }
 
-    logger.debug("Venafi LDAP: requesting API key from %s.", url)
+    logger.warning(
+        "Venafi: using legacy LDAP/API-key authentication (/vedsdk/authorize). "
+        "This endpoint was removed in TPP 22.3. Consider migrating to OAuth 2.0 "
+        "(/vedauth/authorize/oauth) for TPP 22.3+ compatibility.",
+        extra={"url": url},
+    )
 
     resp = session.post(url, json=payload, timeout=timeout)
 
@@ -235,13 +309,18 @@ def _authenticate_ldap(
             f"Venafi LDAP unexpected response: HTTP {resp.status_code} — {resp.text[:300]}"
         )
 
-    data: JsonDict = resp.json()
+    try:
+        data: JsonDict = resp.json()
+    except (ValueError, requests.exceptions.JSONDecodeError) as exc:
+        raise VenafiLDAPAuthError(
+            f"Venafi LDAP response contained invalid JSON: {resp.text[:200]}"
+        ) from exc
     api_key: str = data.get("APIKey", "")
     if not api_key:
         raise VenafiLDAPAuthError("Venafi LDAP response did not contain an APIKey.")
 
     session.headers["X-Venafi-Api-Key"] = api_key
-    logger.info("Venafi: authenticated via LDAP/VEdSDK.")
+    logger.info("Venafi: authenticated via LDAP/VEdSDK.", extra={})
 
 
 def authenticate(
@@ -256,7 +335,18 @@ def authenticate(
     2. Vault secret at the configured path.
 
     The auth method (``oauth`` or ``ldap``) is determined by
-    ``venafi_cfg["auth_method"]``.
+    ``venafi_cfg["auth_method"]``:
+
+    * ``"oauth"`` — Uses ``POST /vedauth/authorize/oauth`` (TPP 20.1+,
+      required for TPP 22.3+).  Returns a Bearer token.
+    * ``"ldap"`` — Uses ``POST /vedsdk/authorize`` (pre-22.3 only).
+      Returns an API key.  **Removed in TPP 22.3.**
+
+    .. note::
+       The caller is responsible for closing the returned session (e.g. via a
+       ``with`` statement or an explicit ``session.close()`` call) to release
+       the underlying connection pool.  On authentication failure the session
+       is closed automatically before the exception is re-raised.
     """
     session = _build_session(venafi_cfg)
     base = _base_url(venafi_cfg)
@@ -268,27 +358,37 @@ def authenticate(
 
     auth_method: str = venafi_cfg.get("auth_method", "oauth")
 
-    if auth_method == "oauth":
-        _authenticate_oauth(
-            session,
-            base,
-            username,
-            password,
-            venafi_cfg,
-            timeout=timeout,
-        )
-    elif auth_method == "ldap":
-        _authenticate_ldap(
-            session,
-            base,
-            username,
-            password,
-            timeout=timeout,
-        )
-    else:
-        raise ConfigurationError(
-            f"Unsupported venafi.auth_method '{auth_method}'. Supported: 'oauth', 'ldap'."
-        )
+    try:
+        if auth_method == "oauth":
+            # OAuth 2.0 via /vedauth/authorize/oauth — supported on TPP 20.1+,
+            # required on TPP 22.3+ (v23, v25.3).
+            _authenticate_oauth(
+                session,
+                base,
+                username,
+                password,
+                venafi_cfg,
+                timeout=timeout,
+            )
+        elif auth_method == "ldap":
+            # Legacy API-key via /vedsdk/authorize — supported on TPP < 22.3
+            # only.  Deprecated in TPP 20.1, removed in TPP 22.3.
+            _authenticate_ldap(
+                session,
+                base,
+                username,
+                password,
+                timeout=timeout,
+            )
+        else:
+            raise ConfigurationError(
+                f"Unsupported venafi.auth_method '{auth_method}'. "
+                f"Supported: 'oauth' (TPP 20.1+, required 22.3+), "
+                f"'ldap' (TPP < 22.3 only)."
+            )
+    except Exception:
+        session.close()
+        raise
 
     return session
 
@@ -298,11 +398,13 @@ def authenticate(
 # ============================================================================
 
 
-def _build_retry_decorator(venafi_cfg: JsonDict):
+def _build_retry_decorator(venafi_cfg: JsonDict) -> Callable[..., Any]:
     """Return a tenacity ``retry`` decorator from the venafi retry config."""
     retry_cfg: JsonDict = venafi_cfg.get("retry", {})
     return retry(
-        retry=retry_if_exception_type((requests.ConnectionError, requests.Timeout)),
+        retry=retry_if_exception_type(
+            (requests.ConnectionError, requests.Timeout, requests.exceptions.HTTPError)
+        ),
         stop=stop_after_attempt(int(retry_cfg.get("max_attempts", 5))),
         wait=wait_exponential(
             multiplier=float(retry_cfg.get("wait_multiplier", 1.5)),
@@ -313,7 +415,7 @@ def _build_retry_decorator(venafi_cfg: JsonDict):
     )
 
 
-def _build_circuit_breaker(venafi_cfg: JsonDict):
+def _build_circuit_breaker(venafi_cfg: JsonDict) -> Callable[..., Any]:
     """Return a circuit breaker decorator from the venafi config."""
     cb_cfg: JsonDict = venafi_cfg.get("circuit_breaker", {})
     return create_circuit_breaker(
@@ -323,25 +425,60 @@ def _build_circuit_breaker(venafi_cfg: JsonDict):
     )
 
 
+def _parse_certificate_summary(entry: JsonDict) -> VenafiCertificateSummary:
+    """Parse a raw API entry into a ``VenafiCertificateSummary``."""
+    return VenafiCertificateSummary(
+        guid=entry.get("Guid", entry.get("guid", "")),
+        dn=entry.get("DN", entry.get("dn", "")),
+        name=entry.get("Name", entry.get("name", "")),
+        created_on=entry.get("CreatedOn", entry.get("created_on", "")),
+        schema_class=entry.get("SchemaClass", entry.get("schema_class", "")),
+        approx_not_after=entry.get(
+            "X509.NotAfter",
+            entry.get("ValidTo", ""),
+        ),
+    )
+
+
 # ============================================================================
 # Response helpers
 # ============================================================================
 
 
 def _raise_for_status(resp: requests.Response, context: str) -> None:
-    """Raise an appropriate Venafi exception for non-2xx responses."""
+    """Raise an appropriate Venafi exception for non-2xx responses.
+
+    HTTP status code mapping per Venafi TPP spec:
+    * **401** — Expired/revoked token.  Consider refreshing via
+      ``POST /vedauth/authorize/token``.
+    * **403** — Insufficient scope (since TPP 20.4; was 401 before).
+    * **404** — Object does not exist.
+    * **400** — Missing/invalid parameters, expired grant.
+    * **409** — Object already exists or read-only.
+    * **500** — CA unreachable, internal failures.
+
+    .. note::
+       TPP does **not** return HTTP 429.  Rate limiting is handled via the
+       configurable session pool model.
+    """
     if resp.ok:
         return
 
     status = resp.status_code
-    body = resp.text[:500]
+    body = resp.text[:_MAX_ERROR_BODY]
 
     if status == 401:
         raise VenafiAuthenticationError(
-            f"{context}: authentication expired or invalid (HTTP 401)."
+            f"{context}: authentication expired or invalid (HTTP 401). "
+            "If using OAuth, try refreshing the token via "
+            "POST /vedauth/authorize/token."
         )
     if status == 403:
-        raise VenafiAuthenticationError(f"{context}: forbidden (HTTP 403). Check permissions.")
+        raise VenafiAuthenticationError(
+            f"{context}: forbidden (HTTP 403). Check token scopes and "
+            "object permissions. Note: TPP 20.4+ returns 403 for "
+            "insufficient scope (was 401 in earlier versions)."
+        )
     if status == 404:
         raise VenafiCertificateNotFoundError(f"{context}: resource not found (HTTP 404).")
 
@@ -365,11 +502,18 @@ def _approve_workflow_tickets(
     *,
     timeout: int = 30,
 ) -> None:
-    """Find and approve any pending workflow tickets for a certificate DN."""
+    """Find and approve any pending workflow tickets for a certificate DN.
+
+    Spec reference:
+    * ``POST /vedsdk/workflow/ticket/enumerate`` — list tickets for an object.
+    * ``POST /vedsdk/workflow/ticket/updatestatus`` — approve or reject.
+      Request: ``{"GUID": "...", "Status": "Approved", "Explanation": "..."}``.
+    """
     approval_cfg: JsonDict = venafi_cfg.get("approval", {})
     reason: str = approval_cfg.get("reason", "Automated renewal approved by certmesh")
 
     # Step 1: list pending tickets for the object
+    # Spec: POST /vedsdk/workflow/ticket/enumerate
     list_url = f"{base}/vedsdk/workflow/ticket/enumerate"
     list_payload: JsonDict = {"ObjectDN": certificate_dn}
 
@@ -380,21 +524,25 @@ def _approve_workflow_tickets(
     tickets: list[JsonDict] = data.get("Tickets", data.get("tickets", []))
 
     if not tickets:
-        logger.debug("No pending workflow tickets for DN='%s'.", certificate_dn)
+        logger.debug("No pending workflow tickets.", extra={"certificate_dn": certificate_dn})
         return
 
     # Step 2: approve each ticket
-    approve_url = f"{base}/vedsdk/workflow/ticket/update"
+    # Spec: POST /vedsdk/workflow/ticket/updatestatus (NOT /ticket/update)
+    approve_url = f"{base}/vedsdk/workflow/ticket/updatestatus"
 
     for ticket in tickets:
-        ticket_id = ticket.get("Id", ticket.get("id"))
-        if ticket_id is None:
-            logger.warning("Workflow ticket missing 'Id' field: %s", ticket)
+        # Tickets carry a GUID identifier per spec.  Fall back to "Id" for
+        # older TPP versions that may still use integer IDs.
+        ticket_guid = ticket.get("GUID", ticket.get("Guid", ticket.get("Id", ticket.get("id"))))
+        if ticket_guid is None:
+            logger.warning("Workflow ticket missing GUID/Id field.", extra={"ticket": ticket})
             continue
 
+        # Spec: {"GUID": "...", "Status": "Approved", "Explanation": "..."}
         approve_payload: JsonDict = {
-            "Id": ticket_id,
-            "Result": 1,  # 1 = Approved
+            "GUID": str(ticket_guid),
+            "Status": "Approved",
             "Explanation": reason,
         }
 
@@ -406,15 +554,14 @@ def _approve_workflow_tickets(
 
         if not approve_resp.ok:
             raise VenafiWorkflowApprovalError(
-                f"Failed to approve workflow ticket {ticket_id} for "
+                f"Failed to approve workflow ticket {ticket_guid} for "
                 f"DN='{certificate_dn}': HTTP {approve_resp.status_code} — "
                 f"{approve_resp.text[:300]}"
             )
 
         logger.info(
-            "Approved workflow ticket %s for DN='%s'.",
-            ticket_id,
-            certificate_dn,
+            "Approved workflow ticket.",
+            extra={"ticket_guid": ticket_guid, "certificate_dn": certificate_dn},
         )
 
 
@@ -433,6 +580,17 @@ def _poll_certificate_ready(
 ) -> None:
     """Poll until the certificate DN has reached ``stage >= 500`` (issued).
 
+    Spec reference: ``GET /vedsdk/Certificates/{guid}`` for metadata.
+    Stage values per spec:
+    * Stage -1 = "Queued for renewal"
+    * Stage 0 = "Not yet available"
+    * Stage >= 500 = Certificate issued / available for download
+
+    .. note::
+       TPP uses a **Workflow/Ticket** system for approvals — there are no
+       WebSocket, long-polling, or async job endpoints.  Polling is the
+       standard approach.
+
     Raises ``VenafiPollingTimeoutError`` if the timeout elapses.
     """
     polling_cfg: JsonDict = venafi_cfg.get("polling", {})
@@ -440,9 +598,13 @@ def _poll_certificate_ready(
     max_wait: int = int(polling_cfg.get("max_wait_seconds", 1800))
 
     detail_url = f"{base}/vedsdk/certificates"
-    elapsed = 0
+    start_time = time.monotonic()
 
-    while elapsed < max_wait:
+    while True:
+        elapsed = time.monotonic() - start_time
+        if elapsed >= max_wait:
+            break
+
         params: JsonDict = {"ObjectDN": certificate_dn}
         resp = session.get(detail_url, params=params, timeout=timeout)
 
@@ -452,18 +614,19 @@ def _poll_certificate_ready(
             status_text: str = data.get("Status", data.get("status", ""))
 
             logger.debug(
-                "Poll DN='%s': stage=%d, status='%s', elapsed=%ds.",
-                certificate_dn,
-                stage,
-                status_text,
-                elapsed,
+                "Poll certificate status.",
+                extra={
+                    "certificate_dn": certificate_dn,
+                    "stage": stage,
+                    "status": status_text,
+                    "elapsed_seconds": elapsed,
+                },
             )
 
             if stage >= 500:
                 logger.info(
-                    "Certificate DN='%s' is ready (stage=%d).",
-                    certificate_dn,
-                    stage,
+                    "Certificate is ready.",
+                    extra={"certificate_dn": certificate_dn, "stage": stage},
                 )
                 return
         else:
@@ -472,13 +635,11 @@ def _poll_certificate_ready(
             if 400 <= resp.status_code < 500 and resp.status_code not in (404, 408, 429):
                 _raise_for_status(resp, f"Poll certificate DN='{certificate_dn}'")
             logger.warning(
-                "Poll DN='%s': HTTP %d (will retry).",
-                certificate_dn,
-                resp.status_code,
+                "Poll certificate: unexpected HTTP status (will retry).",
+                extra={"certificate_dn": certificate_dn, "status_code": resp.status_code},
             )
 
         time.sleep(interval)
-        elapsed += interval
 
     raise VenafiPollingTimeoutError(
         f"Certificate DN='{certificate_dn}' did not reach ready state within {max_wait}s."
@@ -499,7 +660,15 @@ def _download_pkcs12(
     include_chain: bool = True,
     timeout: int = 30,
 ) -> bytes:
-    """Retrieve a PKCS#12 bundle from Venafi TPP (server-side key mode)."""
+    """Retrieve a PKCS#12 bundle from Venafi TPP (server-side key mode).
+
+    Spec reference: ``POST /vedsdk/Certificates/Retrieve``
+    Required token scope: ``certificate:manage``
+    Required permissions: Read + Private Key Read
+
+    Format MIME type for PKCS#12: ``application/x-pkcs12``.
+    Password must be at least 12 chars with 3 of 4 char types.
+    """
     url = f"{base}/vedsdk/certificates/retrieve"
 
     payload: JsonDict = {
@@ -523,7 +692,7 @@ def _download_pkcs12(
     _raise_for_status(resp, f"PKCS#12 retrieve DN='{certificate_dn}'")
 
     content_type = resp.headers.get("Content-Type", "")
-    if "application/json" in content_type:
+    if _CONTENT_TYPE_JSON in content_type:
         # Venafi sometimes returns a JSON wrapper with a Base64-encoded body
         data: JsonDict = resp.json()
         cert_data_b64: str = data.get("CertificateData", "")
@@ -550,8 +719,12 @@ def _download_base64_cert(
 ) -> str:
     """Retrieve a Base64-encoded certificate (no private key) from Venafi TPP.
 
+    Spec reference: ``POST /vedsdk/Certificates/Retrieve`` with
+    ``Format="Base64"`` and ``IncludePrivateKey=false``.
+
     Used in the client-side CSR flow where the private key was never sent to
-    Venafi.
+    Venafi.  For Base64/PEM format, ``CertificateData`` IS the PEM content
+    (already base64-encoded PEM).
     """
     url = f"{base}/vedsdk/certificates/retrieve"
 
@@ -566,7 +739,7 @@ def _download_base64_cert(
     _raise_for_status(resp, f"Base64 retrieve DN='{certificate_dn}'")
 
     content_type = resp.headers.get("Content-Type", "")
-    if "application/json" in content_type:
+    if _CONTENT_TYPE_JSON in content_type:
         data: JsonDict = resp.json()
         cert_data: str = data.get("CertificateData", "")
         if not cert_data:
@@ -579,6 +752,68 @@ def _download_base64_cert(
         return cert_data
 
     return resp.text
+
+
+def _assemble_certificate_bundle(
+    session: requests.Session,
+    base: str,
+    certificate_dn: str,
+    source_id: str,
+    venafi_cfg: JsonDict,
+    timeout: int,
+    *,
+    use_csr: bool,
+    private_key_pem_bytes: bytes | None,
+) -> CertificateBundle:
+    """Download and assemble a ``CertificateBundle`` after Venafi issues the certificate.
+
+    Two paths depending on ``use_csr``:
+
+    * ``use_csr=True`` — client-side key: download only the signed certificate
+      via ``_download_base64_cert`` and combine with the locally held private key.
+    * ``use_csr=False`` — server-side key: download the full PKCS#12 bundle via
+      ``_download_pkcs12`` and extract key + certificate from it.
+
+    Args:
+        session: Authenticated Venafi session.
+        base: Base URL of the Venafi TPP instance.
+        certificate_dn: DN of the issued certificate (e.g. ``\\VED\\Policy\\...``).
+        source_id: GUID or DN used as the bundle ``source_id``.
+        venafi_cfg: The ``venafi`` configuration section.
+        timeout: HTTP timeout in seconds.
+        use_csr: Whether the request used a client-side CSR.
+        private_key_pem_bytes: The locally generated private key bytes (required when
+            ``use_csr=True``; ignored otherwise).
+
+    Returns:
+        Assembled ``CertificateBundle``.
+    """
+    if use_csr:
+        if private_key_pem_bytes is None:
+            raise VenafiAPIError(
+                "Internal error: private key bytes were not generated for "
+                "client-side CSR request.",
+                status_code=0,
+            )
+        cert_pem_str = _download_base64_cert(session, base, certificate_dn, timeout=timeout)
+        cert_pem_bytes = cert_pem_str.encode("utf-8")
+        leaf_pem, chain_pem = _split_pem_chain(cert_pem_bytes)
+        return cu.assemble_bundle(
+            cert_pem=leaf_pem,
+            private_key_pem=private_key_pem_bytes,
+            chain_pem=chain_pem,
+            source_id=source_id,
+        )
+    else:
+        passphrase = _resolve_pkcs12_passphrase(venafi_cfg)
+        pkcs12_bytes = _download_pkcs12(session, base, certificate_dn, passphrase, timeout=timeout)
+        cert_pem, key_pem, chain_pem = cu.parse_pkcs12_bundle(pkcs12_bytes, passphrase)
+        return cu.assemble_bundle(
+            cert_pem=cert_pem,
+            private_key_pem=key_pem,
+            chain_pem=chain_pem,
+            source_id=source_id,
+        )
 
 
 def _resolve_pkcs12_passphrase(venafi_cfg: JsonDict) -> str:
@@ -609,14 +844,19 @@ def renew_and_download_certificate(
 ) -> CertificateBundle:
     """Renew an existing Venafi TPP certificate and download the result.
 
+    Spec reference: ``POST /vedsdk/Certificates/Renew``
+    Required token scope: ``certificate:manage``
+    Required permissions: Write + Private Key Read
+
     Workflow:
-    1. POST ``/vedsdk/certificates/renew`` to initiate the renewal.
-    2. Approve any pending workflow tickets.
-    3. Poll until the certificate reaches *issued* state.
-    4. Download the PKCS#12 bundle and extract the material.
+    1. ``POST /vedsdk/certificates/renew`` to initiate the renewal.
+    2. ``POST /vedsdk/workflow/ticket/enumerate`` + ``updatestatus`` to
+       approve any pending workflow tickets.
+    3. Poll ``GET /vedsdk/certificates/{guid}`` until stage ≥ 500 (issued).
+    4. ``POST /vedsdk/certificates/retrieve`` to download the PKCS#12 bundle.
     5. Assemble and return a ``CertificateBundle``.
 
-    This function is wrapped with retry + circuit breaker decorators.
+    This function is wrapped with tenacity retry + circuit breaker decorators.
     """
     base = _base_url(venafi_cfg)
     timeout = _timeout(venafi_cfg)
@@ -628,12 +868,18 @@ def renew_and_download_certificate(
     def _inner() -> CertificateBundle:
         # ----- 1. Initiate renewal -----
         renew_url = f"{base}/vedsdk/certificates/renew"
+        renew_payload: JsonDict
         if _is_guid(certificate_guid):
-            renew_payload: JsonDict = {
+            renew_payload = {
                 "CertificateGUID": f"{{{certificate_guid}}}",
             }
         else:
-            renew_payload: JsonDict = {"CertificateDN": f"\\VED\\Policy\\{certificate_guid}"}
+            # Accept both short names (prefixed automatically) and full
+            # DN paths (starting with \VED\) to avoid double-prefixing.
+            dn = certificate_guid
+            if not dn.startswith("\\VED\\"):
+                dn = f"\\VED\\Policy\\{dn}"
+            renew_payload = {"CertificateDN": dn}
 
         resp = session.post(renew_url, json=renew_payload, timeout=timeout)
         _raise_for_status(resp, f"Renew certificate GUID='{certificate_guid}'")
@@ -647,7 +893,7 @@ def renew_and_download_certificate(
                 status_code=resp.status_code,
             )
 
-        logger.info("Renewal initiated for GUID='%s'.", certificate_guid)
+        logger.info("Renewal initiated.", extra={"certificate_guid": certificate_guid})
 
         # We need the DN for subsequent calls
         certificate_dn: str = renew_data.get(
@@ -675,8 +921,8 @@ def renew_and_download_certificate(
             )
         except VenafiWorkflowApprovalError:
             logger.warning(
-                "Workflow approval failed for DN='%s'; certificate may already be approved.",
-                certificate_dn,
+                "Workflow approval failed; certificate may already be approved.",
+                extra={"certificate_dn": certificate_dn},
             )
 
         # ----- 3. Poll for completion -----
@@ -713,10 +959,12 @@ def renew_and_download_certificate(
         )
 
         logger.info(
-            "Venafi renewal complete for GUID='%s' (CN='%s', serial=%s).",
-            certificate_guid,
-            bundle.common_name,
-            bundle.serial_number,
+            "Venafi renewal complete.",
+            extra={
+                "certificate_guid": certificate_guid,
+                "common_name": bundle.common_name,
+                "serial": bundle.serial_number,
+            },
         )
         return bundle
 
@@ -737,8 +985,16 @@ def list_certificates(
 ) -> list[VenafiCertificateSummary]:
     """List certificates managed by Venafi TPP with pagination.
 
-    Calls ``GET /vedsdk/certificates/`` with ``Limit`` and ``Offset`` query
-    parameters.
+    Spec reference: ``GET /vedsdk/Certificates/``
+    Required token scope: ``certificate`` (read access implied)
+
+    Query parameters: ``Limit`` (default 100), ``Offset``.
+    Response includes ``Certificates`` array, ``DataRange``, ``TotalCount``,
+    and ``_links`` for next/previous pagination.
+
+    .. note::
+       Trailing slash on the URL may be required in some TPP versions —
+       included for safety per spec.
     """
     base = _base_url(venafi_cfg)
     timeout = _timeout(venafi_cfg)
@@ -756,28 +1012,11 @@ def list_certificates(
 
         data: JsonDict = resp.json()
         raw_certs: list[JsonDict] = data.get("Certificates", data.get("certificates", []))
-
-        summaries: list[VenafiCertificateSummary] = []
-        for entry in raw_certs:
-            summaries.append(
-                VenafiCertificateSummary(
-                    guid=entry.get("Guid", entry.get("guid", "")),
-                    dn=entry.get("DN", entry.get("dn", "")),
-                    name=entry.get("Name", entry.get("name", "")),
-                    created_on=entry.get("CreatedOn", entry.get("created_on", "")),
-                    schema_class=entry.get("SchemaClass", entry.get("schema_class", "")),
-                    approx_not_after=entry.get(
-                        "X509.NotAfter",
-                        entry.get("ValidTo", ""),
-                    ),
-                )
-            )
+        summaries = [_parse_certificate_summary(entry) for entry in raw_certs]
 
         logger.info(
-            "Venafi: listed %d certificate(s) (offset=%d, limit=%d).",
-            len(summaries),
-            offset,
-            limit,
+            "Venafi: listed certificates.",
+            extra={"count": len(summaries), "offset": offset, "limit": limit},
         )
         return summaries
 
@@ -787,6 +1026,50 @@ def list_certificates(
 # ============================================================================
 # Public API: search_certificates
 # ============================================================================
+
+
+def _build_search_payload(
+    *,
+    common_name: str | None,
+    san_dns: str | None,
+    serial_number: str | None,
+    thumbprint: str | None,
+    issuer: str | None,
+    key_size: int | None,
+    valid_to_less_than: str | None,
+    valid_to_greater_than: str | None,
+    managed_by: str | None,
+    stage: int | None,
+    limit: int,
+    offset: int,
+) -> JsonDict:
+    """Build the filter payload dict for a certificate search request.
+
+    Only non-``None`` optional filter parameters are included in the
+    returned dict.  ``Limit`` and ``Offset`` are always present.
+    """
+    payload: JsonDict = {
+        "Limit": limit,
+        "Offset": offset,
+    }
+
+    _optional_fields: list[tuple[str, object]] = [
+        ("CN", common_name),
+        ("SAN-DNS", san_dns),
+        ("Serial", serial_number),
+        ("Thumbprint", thumbprint),
+        ("Issuer", issuer),
+        ("KeySize", key_size),
+        ("ValidToLess", valid_to_less_than),
+        ("ValidToGreater", valid_to_greater_than),
+        ("ManagedBy", managed_by),
+        ("Stage", stage),
+    ]
+    for key, value in _optional_fields:
+        if value is not None:
+            payload[key] = value
+
+    return payload
 
 
 def search_certificates(
@@ -806,71 +1089,54 @@ def search_certificates(
     limit: int = 100,
     offset: int = 0,
 ) -> list[VenafiCertificateSummary]:
-    """Search certificates via ``POST /vedsdk/certificates/`` with filters.
+    """Search certificates via ``GET /vedsdk/Certificates/`` with filters.
 
-    Only non-``None`` filter parameters are included in the request body.
+    Spec reference: ``GET /vedsdk/Certificates/``
+    Required token scope: ``certificate`` (read access implied)
+
+    The spec defines all filter fields as query parameters for GET requests.
+    This implementation sends them as a JSON POST body, which Venafi TPP also
+    accepts.  Only non-``None`` filter parameters are included.
+
+    Available filters per spec: ``CN``, ``SAN-DNS``, ``Serial``,
+    ``Thumbprint``, ``Issuer``, ``KeySize``, ``ValidToLess``,
+    ``ValidToGreater``, ``ManagedBy``, ``Stage``, and many more.
     """
     base = _base_url(venafi_cfg)
     timeout = _timeout(venafi_cfg)
     retry_dec = _build_retry_decorator(venafi_cfg)
     cb_dec = _build_circuit_breaker(venafi_cfg)
 
+    payload = _build_search_payload(
+        common_name=common_name,
+        san_dns=san_dns,
+        serial_number=serial_number,
+        thumbprint=thumbprint,
+        issuer=issuer,
+        key_size=key_size,
+        valid_to_less_than=valid_to_less_than,
+        valid_to_greater_than=valid_to_greater_than,
+        managed_by=managed_by,
+        stage=stage,
+        limit=limit,
+        offset=offset,
+    )
+
     @cb_dec
     @retry_dec
     def _inner() -> list[VenafiCertificateSummary]:
         url = f"{base}/vedsdk/certificates/"
-
-        payload: JsonDict = {
-            "Limit": limit,
-            "Offset": offset,
-        }
-
-        if common_name is not None:
-            payload["CN"] = common_name
-        if san_dns is not None:
-            payload["SAN-DNS"] = san_dns
-        if serial_number is not None:
-            payload["Serial"] = serial_number
-        if thumbprint is not None:
-            payload["Thumbprint"] = thumbprint
-        if issuer is not None:
-            payload["Issuer"] = issuer
-        if key_size is not None:
-            payload["KeySize"] = key_size
-        if valid_to_less_than is not None:
-            payload["ValidToLess"] = valid_to_less_than
-        if valid_to_greater_than is not None:
-            payload["ValidToGreater"] = valid_to_greater_than
-        if managed_by is not None:
-            payload["ManagedBy"] = managed_by
-        if stage is not None:
-            payload["Stage"] = stage
 
         resp = session.post(url, json=payload, timeout=timeout)
         _raise_for_status(resp, "Search certificates")
 
         data: JsonDict = resp.json()
         raw_certs: list[JsonDict] = data.get("Certificates", data.get("certificates", []))
-
-        summaries: list[VenafiCertificateSummary] = []
-        for entry in raw_certs:
-            summaries.append(
-                VenafiCertificateSummary(
-                    guid=entry.get("Guid", entry.get("guid", "")),
-                    dn=entry.get("DN", entry.get("dn", "")),
-                    name=entry.get("Name", entry.get("name", "")),
-                    created_on=entry.get("CreatedOn", entry.get("created_on", "")),
-                    schema_class=entry.get("SchemaClass", entry.get("schema_class", "")),
-                    approx_not_after=entry.get(
-                        "X509.NotAfter",
-                        entry.get("ValidTo", ""),
-                    ),
-                )
-            )
+        summaries = [_parse_certificate_summary(entry) for entry in raw_certs]
 
         logger.info(
-            "Venafi: search returned %d certificate(s).",
-            len(summaries),
+            "Venafi: search returned certificates.",
+            extra={"count": len(summaries)},
         )
         return summaries
 
@@ -890,7 +1156,13 @@ def describe_certificate(
 ) -> VenafiCertificateDetail:
     """Retrieve detailed information for a single certificate by GUID.
 
-    Calls ``GET /vedsdk/certificates/{guid}``.
+    Spec reference: ``GET /vedsdk/Certificates/{guid}``
+    Required token scope: ``certificate`` (read access implied)
+
+    Returns the full certificate object including ``CertificateDetails``
+    (CN, KeyAlgorithm, KeySize, Serial, Thumbprint, ValidFrom, ValidTo,
+    Subject, SubjectAltNameDNS, Issuer, SignatureAlgorithm) and
+    ``ProcessingDetails`` (InError, InProcess, Stage, Status).
     """
     base = _base_url(venafi_cfg)
     timeout = _timeout(venafi_cfg)
@@ -915,28 +1187,30 @@ def describe_certificate(
             san_entries = [s.strip() for s in raw_sans.split(",")]
 
         detail = VenafiCertificateDetail(
-            guid=d.get("Guid", d.get("guid", certificate_guid)),
-            dn=d.get("DN", d.get("dn", "")),
-            name=d.get("Name", d.get("name", "")),
-            created_on=d.get("CreatedOn", d.get("created_on", "")),
-            serial_number=d.get("Serial", d.get("serial", "")),
-            thumbprint=d.get("Thumbprint", d.get("thumbprint", "")),
-            valid_from=d.get("ValidFrom", d.get("valid_from", "")),
-            valid_to=d.get("ValidTo", d.get("valid_to", "")),
-            issuer=d.get("Issuer", d.get("issuer", "")),
-            subject=d.get("Subject", d.get("subject", "")),
-            key_algorithm=d.get("KeyAlgorithm", d.get("key_algorithm", "")),
-            key_size=int(d.get("KeySize", d.get("key_size", 0))),
+            guid=d.get("Guid") or d.get("guid") or certificate_guid,
+            dn=d.get("DN") or d.get("dn") or "",
+            name=d.get("Name") or d.get("name") or "",
+            created_on=d.get("CreatedOn") or d.get("created_on") or "",
+            serial_number=d.get("Serial") or d.get("serial") or "",
+            thumbprint=d.get("Thumbprint") or d.get("thumbprint") or "",
+            valid_from=d.get("ValidFrom") or d.get("valid_from") or "",
+            valid_to=d.get("ValidTo") or d.get("valid_to") or "",
+            issuer=d.get("Issuer") or d.get("issuer") or "",
+            subject=d.get("Subject") or d.get("subject") or "",
+            key_algorithm=d.get("KeyAlgorithm") or d.get("key_algorithm") or "",
+            key_size=int(d.get("KeySize") or d.get("key_size") or 0),
             san_dns_names=san_entries,
-            stage=int(d.get("Stage", d.get("stage", 0))),
-            status=d.get("Status", d.get("status", "")),
-            in_error=bool(d.get("InError", d.get("in_error", False))),
+            stage=int(d.get("Stage") or d.get("stage") or 0),
+            status=d.get("Status") or d.get("status") or "",
+            in_error=bool(d.get("InError") or d.get("in_error") or False),
         )
 
         logger.info(
-            "Venafi: described certificate GUID='%s' (CN-like subject='%s').",
-            certificate_guid,
-            detail.subject[:80] if detail.subject else "(empty)",
+            "Venafi: described certificate.",
+            extra={
+                "certificate_guid": certificate_guid,
+                "subject": detail.subject[:80] if detail.subject else "(empty)",
+            },
         )
         return detail
 
@@ -960,22 +1234,28 @@ def revoke_certificate(
 ) -> JsonDict:
     """Revoke a certificate in Venafi TPP.
 
-    Calls ``POST /vedsdk/certificates/revoke``.
+    Spec reference: ``POST /vedsdk/Certificates/Revoke``
 
     Provide either ``certificate_dn`` or ``thumbprint`` to identify the
-    certificate.
+    certificate.  Revocation reason codes follow RFC 5280 CRLReason:
+    0=Unspecified, 1=KeyCompromise, 2=CACompromise, 3=AffiliationChanged,
+    4=Superseded, 5=CessationOfOperation.
+
+    Required token scope: ``certificate:revoke``.
 
     Args:
         session: An authenticated Venafi session.
         venafi_cfg: The ``venafi`` configuration section.
         certificate_dn: The distinguished name of the certificate object.
         thumbprint: The SHA-1 thumbprint of the certificate.
-        reason: Revocation reason code (0=unspecified, 1=key_compromise, etc.).
-        comments: Optional human-readable comment attached to the revocation.
-        disable: If ``True``, also disable the certificate object in TPP.
+        reason: Revocation reason code (0-5 per RFC 5280).
+        comments: Human-readable comment (max 250 chars for Entrust CAs).
+        disable: If ``True``, disable the cert object (no replacement).
+            ``False`` allows re-enrollment.
 
     Returns:
         The JSON response body from the revocation endpoint.
+        On success: ``{"Requested": true, "Success": true}``.
 
     Raises:
         VenafiAPIError: On unexpected API errors.
@@ -1006,7 +1286,9 @@ def revoke_certificate(
         if comments:
             payload["Comments"] = comments
         if disable:
-            payload["Disabled"] = True
+            # Spec: field name is "Disable" (not "Disabled").
+            # true = disable cert (no replacement), false = allow re-enrollment.
+            payload["Disable"] = True
 
         resp = session.post(url, json=payload, timeout=timeout)
         _raise_for_status(resp, "Revoke certificate")
@@ -1023,9 +1305,8 @@ def revoke_certificate(
 
         identifier = certificate_dn or thumbprint
         logger.info(
-            "Venafi: revoked certificate '%s' (reason=%d).",
-            identifier,
-            reason,
+            "Venafi: revoked certificate.",
+            extra={"identifier": identifier, "reason": reason},
         )
         return result
 
@@ -1049,18 +1330,25 @@ def request_certificate(
 ) -> CertificateBundle:
     """Request a new certificate from Venafi TPP.
 
-    Calls ``POST /vedsdk/certificates/request`` to submit a new enrollment
-    request.  After the certificate is issued, downloads and returns the
-    material as a ``CertificateBundle``.
+    Spec reference: ``POST /vedsdk/Certificates/Request``
+    Required token scope: ``certificate:manage``
+    Required permissions: Create permission to PolicyDN + Private Key Read
+
+    Submits a new enrollment request and, after issuance, downloads and
+    returns the material as a ``CertificateBundle``.
 
     Two modes are supported:
 
     * **Server-side key** (``use_csr=False``): Venafi generates the key pair.
-      After issuance the PKCS#12 bundle is downloaded and the key is
-      extracted locally.
+      After issuance the PKCS#12 bundle is downloaded via
+      ``POST /vedsdk/Certificates/Retrieve`` and the key is extracted locally.
     * **Client-side CSR** (``use_csr=True``): The client generates an RSA key
-      pair and CSR, submits the CSR to Venafi, and downloads only the signed
-      certificate.
+      pair and CSR, submits the CSR via the ``PKCS10`` field, and downloads
+      only the signed certificate.
+
+    v25.3 additions: ``SidExtensionIdentity`` and ``SidExtensionValue``
+    fields are available for AD Security Identifier certificate extensions
+    but are not currently used by this function.
 
     Args:
         session: An authenticated Venafi session.
@@ -1097,10 +1385,13 @@ def request_certificate(
         }
 
         # SAN DNS entries
+        # Spec: SubjectAltNames accepts both numeric Type and string TypeName.
+        # Valid TypeName values: "DNS", "IPAddress", "Email", "URI", "OtherName"
+        # Equivalent numeric Type values: 2 (DNS), 7 (IP), 1 (Email), 6 (URI), 0 (Other)
+        # Using string "DNS" for clarity per spec examples.
         if subject.san_dns_names:
             payload["SubjectAltNames"] = [
-                {"TypeName": "2", "Name": name}  # Type 2 = DNS name
-                for name in subject.san_dns_names
+                {"TypeName": "DNS", "Name": name} for name in subject.san_dns_names
             ]
 
         # Client-side CSR path
@@ -1112,15 +1403,15 @@ def request_certificate(
             csr_pem = cu.csr_to_pem(csr)
             payload["PKCS10"] = csr_pem
             logger.debug(
-                "Request certificate: using client-side CSR for CN='%s'.",
-                subject.common_name,
+                "Request certificate: using client-side CSR.",
+                extra={"common_name": subject.common_name},
             )
         else:
             # Ask Venafi to generate the key server-side
             payload["KeyBitSize"] = key_size
             logger.debug(
-                "Request certificate: server-side key generation for CN='%s'.",
-                subject.common_name,
+                "Request certificate: server-side key generation.",
+                extra={"common_name": subject.common_name},
             )
 
         # ----- Submit the request -----
@@ -1143,9 +1434,8 @@ def request_certificate(
 
         certificate_guid: str = request_data.get("Guid", request_data.get("guid", ""))
         logger.info(
-            "Venafi: certificate request submitted — DN='%s', GUID='%s'.",
-            certificate_dn,
-            certificate_guid,
+            "Venafi: certificate request submitted.",
+            extra={"certificate_dn": certificate_dn, "certificate_guid": certificate_guid},
         )
 
         # ----- Approve workflow tickets -----
@@ -1159,8 +1449,8 @@ def request_certificate(
             )
         except VenafiWorkflowApprovalError:
             logger.warning(
-                "Workflow approval failed for DN='%s'; may not require approval.",
-                certificate_dn,
+                "Workflow approval failed; may not require approval.",
+                extra={"certificate_dn": certificate_dn},
             )
 
         # ----- Poll for completion -----
@@ -1174,58 +1464,24 @@ def request_certificate(
 
         # ----- Download -----
         source_id = certificate_guid or certificate_dn
-
-        if use_csr:
-            # Client-side key — download only the signed certificate
-            if private_key_pem_bytes is None:
-                raise VenafiAPIError(
-                    "Internal error: private key bytes were not generated for "
-                    "client-side CSR request.",
-                    status_code=0,
-                )
-            cert_pem_str = _download_base64_cert(
-                session,
-                base,
-                certificate_dn,
-                timeout=timeout,
-            )
-            cert_pem_bytes = cert_pem_str.encode("utf-8")
-
-            # Separate leaf cert from chain if concatenated
-            leaf_pem, chain_pem = _split_pem_chain(cert_pem_bytes)
-
-            bundle = cu.assemble_bundle(
-                cert_pem=leaf_pem,
-                private_key_pem=private_key_pem_bytes,
-                chain_pem=chain_pem,
-                source_id=source_id,
-            )
-        else:
-            # Server-side key — download PKCS#12
-            passphrase = _resolve_pkcs12_passphrase(venafi_cfg)
-            pkcs12_bytes = _download_pkcs12(
-                session,
-                base,
-                certificate_dn,
-                passphrase,
-                timeout=timeout,
-            )
-            cert_pem, key_pem, chain_pem = cu.parse_pkcs12_bundle(
-                pkcs12_bytes,
-                passphrase,
-            )
-            bundle = cu.assemble_bundle(
-                cert_pem=cert_pem,
-                private_key_pem=key_pem,
-                chain_pem=chain_pem,
-                source_id=source_id,
-            )
+        bundle = _assemble_certificate_bundle(
+            session=session,
+            base=base,
+            certificate_dn=certificate_dn,
+            source_id=source_id,
+            venafi_cfg=venafi_cfg,
+            timeout=timeout,
+            use_csr=use_csr,
+            private_key_pem_bytes=private_key_pem_bytes,
+        )
 
         logger.info(
-            "Venafi: new certificate issued — CN='%s', serial=%s, GUID='%s'.",
-            bundle.common_name,
-            bundle.serial_number,
-            certificate_guid,
+            "Venafi: new certificate issued.",
+            extra={
+                "common_name": bundle.common_name,
+                "serial": bundle.serial_number,
+                "certificate_guid": certificate_guid,
+            },
         )
         return bundle
 
@@ -1265,7 +1521,7 @@ def _resolve_dn_from_guid(
         raise VenafiCertificateNotFoundError(
             f"Could not resolve DN for GUID='{guid}'. The certificate may not exist."
         )
-    logger.debug("Resolved GUID='%s' -> DN='%s'.", guid, dn)
+    logger.debug("Resolved GUID to DN.", extra={"guid": guid, "dn": dn})
     return dn
 
 
