@@ -1,209 +1,225 @@
 # certmesh
 
-Automated TLS certificate lifecycle management for Python 3.10+.
+[![CI](https://github.com/api-py/certmesh/actions/workflows/ci.yml/badge.svg)](https://github.com/api-py/certmesh/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/certmesh)](https://pypi.org/project/certmesh/)
+[![Python 3.13, 3.14 and 3.15](https://img.shields.io/badge/python-3.13%20%7C%203.14%20%7C%203.15-blue)](pyproject.toml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-A unified CLI and Python API for managing certificates across **DigiCert CertCentral**, **Venafi Trust Protection Platform**, **HashiCorp Vault PKI**, and **AWS Certificate Manager** (public + private CA).
+certmesh issues, delivers and renews TLS certificates from DigiCert, Venafi, HashiCorp Vault, AWS and
+ACME authorities such as Let's Encrypt. It is built for unattended work: a timeout, a restart in the
+middle of an order or a full disk never costs you a private key or a second order.
 
-## Features
+Public certificates may live 200 days today, 100 days from March 2027 and 47 days from March 2029.
+Renewal becomes something no person can watch. certmesh is the part that has to be boring.
 
-- **Multi-provider** -- single tool for DigiCert, Venafi TPP, Vault PKI, and AWS ACM/ACM-PCA
-- **Full lifecycle** -- request, list, search, describe, download, renew, revoke, and export certificates
-- **Credential security** -- secrets come from Vault or environment variables, never from config files
-- **Resilient** -- circuit breakers, exponential-backoff retry, and configurable timeouts on all HTTP calls
-- **Configurable** -- layered config: built-in defaults < YAML file < `CM_*` environment variables
-- **Typed** -- fully typed with `py.typed` marker; dataclass models for all API responses
+![Architecture](docs/diagrams/architecture.svg)
 
-## Installation
+## Quick start
 
-```bash
+```console
 pip install certmesh
 ```
 
-From source:
+```console
+export CM_PROVIDERS_ENABLED=vault-pki
+export CM_VAULT_URL=https://vault.example.com
+export CM_VAULT_AUTH_METHOD=token CM_VAULT_TOKEN=...
+export CM_VAULT_PKI_ROLE=web
 
-```bash
-git clone https://github.com/api-py/certmesh.git
-cd certmesh
-pip install -e ".[dev]"
+certmesh config check                                   # settings, storage and destinations
+certmesh issue vault-pki --cn api.example.com --san www.example.com
+certmesh renew                                          # run this on a schedule
 ```
 
-**Requires Python 3.10, 3.11, 3.12, 3.13, or 3.14.**
+The certificate, its chain and the key are now in `certificates/api.example.com/current/`. Every
+authority uses the same commands. Only the settings differ.
 
-## Quick Start
+| Install | Adds |
+| --- | --- |
+| `certmesh` | Command line and Python library |
+| `certmesh[api]` | REST API with metrics |
+| `certmesh[mcp]` | MCP server for AI assistants |
+| `certmesh[all]` | Both |
 
-```bash
-# Show effective config
-certmesh config show
+## What it guarantees
 
-# Issue a certificate from Vault PKI
-certmesh vault-pki issue --cn myservice.example.com --ttl 720h
+Each promise is held by the named test. The build fails when a test in this table does not exist.
 
-# Request a public ACM certificate
-certmesh acm request --cn myapp.example.com --validation DNS
+| Promise | Test |
+| --- | --- |
+| The key is stored before the authority hears of the request | `test_the_key_is_stored_before_the_authority_hears_of_it` |
+| A lost answer never leads to a second order | `test_a_timeout_never_orders_twice` |
+| A crash at any point is finished by the next run | `test_a_crash_around_the_order_orders_once` |
+| A certificate that does not match the key is never delivered | `test_a_foreign_certificate_is_never_stored` |
+| Certificate and key change together, or not at all | `test_a_failed_write_keeps_the_previous_version` |
+| Two renewal runs never overlap | `test_runs_never_overlap` |
+| One failing certificate does not stop the others | `test_one_failure_does_not_stop_the_others` |
+| Orders that wait for an approval do not delay the others | `test_slow_orders_do_not_starve_the_others` |
+| An order that vanished at the authority is replaced | `test_a_lost_order_is_replaced` |
+| One broken Venafi object is not taken for an outage | `test_a_certificate_in_an_error_state_is_no_outage` |
+| A typing mistake never switches TLS verification off | `test_tls_verification_never_fails_open` |
+| No API route answers without a valid token | `test_every_route_refuses_strangers` |
+| A stopped container releases its lease and exits | `test_termination_unwinds_and_releases_the_lease` |
 
-# List DigiCert certificates
-certmesh digicert list --status issued
+![How a certificate is issued](docs/diagrams/issuance.svg)
 
-# Renew a Venafi TPP certificate
-certmesh venafi renew --guid "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+## Slow and unreliable upstreams
+
+Trust Protection Platform can take a minute to answer. certmesh expects that by default.
+
+| Pattern | What it does | Venafi default | Other upstreams |
+| --- | --- | --- | --- |
+| Patient timeout | Waits for one answer | 120 seconds | 30 seconds |
+| Total deadline | Bounds an operation with its login, retries and answer | 600 seconds | 120 seconds |
+| Retry by cause | Repeats reads. Repeats an order only when it certainly did not arrive | 4 attempts | 4 attempts |
+| Backoff | Grows with full jitter and honours `Retry-After` | 1 to 30 seconds | same |
+| Circuit breaker | Stops asking an upstream that is down | after 5 failures, for 60 seconds | same |
+| Parallel limit | A slow upstream cannot occupy every worker | 10 requests | same |
+| Lookup | Finds an order whose answer was lost | by policy folder and name | DigiCert by public key, the rest can be repeated safely |
+
+Everything is a setting. For an exceptionally slow installation:
+
+```yaml
+venafi:
+  read_timeout_seconds: 240
+  operation_deadline_seconds: 1800
 ```
+
+The REST API answers a new request at once with `202` and works in the background, so callers never
+hold a connection open while an authority thinks.
+
+## Renewal
+
+`certmesh renew` looks at open requests first. Then it renews every managed certificate of which less
+than a third of its lifetime remains. It starts everything before it waits, so a slow order holds up
+no other. Run it as often as you like: it does nothing when nothing is due.
+
+```console
+certmesh renew --dry-run     # exit code 8 when there is work
+certmesh managed             # what is kept renewed
+certmesh pending             # what is still open
+```
+
+| Exit code | Meaning | Reaction |
+| --- | --- | --- |
+| 0 | Success | None |
+| 1 | Failed, repeating does not help | Alert |
+| 2 | Wrong usage | Fix the command |
+| 3 | Wrong configuration | Fix the setting named in the message |
+| 4 | Not authorized | Fix the credentials |
+| 5 | Not found | Check the identifier |
+| 6 | Try again later | Repeat |
+| 7 | Some certificates failed | Read the report |
+| 8 | A dry run found work | Run without `--dry-run` |
+| 70 | Internal error | Report a bug |
+
+## Containers
+
+The image runs as an unprivileged user, needs no capability and works on a read only file system.
+Inside a container, keep state in Vault, in AWS Secrets Manager or on a volume.
+
+```console
+docker run --rm --read-only --cap-drop=ALL --env-file certmesh.env ghcr.io/api-py/certmesh:4.0.0 renew
+```
+
+* **Amazon ECS**: [task definitions, a schedule and a minimal role](deploy/ecs/README.md).
+* **Kubernetes**: a chart with a CronJob and an optional API.
+
+  ```console
+  helm install certmesh deploy/helm/certmesh --values my-values.yaml
+  ```
+
+* **Your own Python program**: certmesh is a library too.
+
+  ```python
+  from certmesh import IssueRequest, issue, open_app, renew
+
+  app = open_app()
+  issue(app, "venafi", IssueRequest("api.example.com"))
+  report = renew(app)
+  print(report.count("renewed"), "renewed,", report.count("failed"), "failed")
+  ```
+
+  [`examples/renew_in_python.py`](examples/renew_in_python.py) is a complete program for a scheduled
+  task, with signal handling and exit codes.
+
+## REST API
+
+```console
+export CM_API_AUTH_ISSUER=https://login.example.com CM_API_AUTH_AUDIENCE=certmesh
+certmesh serve
+```
+
+| Route | Scope |
+| --- | --- |
+| `GET /v1/providers` | `certmesh.read` |
+| `GET /v1/providers/{provider}/certificates` and `/{certificate_id}` | `certmesh.read` |
+| `POST /v1/requests` with a signing request | `certmesh.write` |
+| `GET /v1/requests/{identifier}` | `certmesh.read` |
+| `POST /v1/revocations` | `certmesh.admin` |
+| `GET /healthz`, `GET /readyz` | none |
+
+The server accepts signing requests only, so private keys never travel. It refuses to start without
+authentication unless it listens on a loopback address. Metrics are served on their own port. Rate
+limits belong to the gateway in front of it.
+
+The command line can use an API in place of the authorities:
+
+```console
+certmesh --remote https://certmesh.example.com issue venafi --cn api.example.com
+certmesh --remote k8s://platform/certmesh-api:80 list venafi
+```
+
+## MCP server
+
+`certmesh mcp` lets an AI assistant answer questions such as "which certificates expire this month?".
+
+```json
+{
+  "mcpServers": {
+    "certmesh": {
+      "command": "certmesh",
+      "args": ["--config", "/etc/certmesh/certmesh.yaml", "mcp"]
+    }
+  }
+}
+```
+
+It only reads. Tools that issue, renew or revoke exist only when `mcp.allow_changes` is true, and
+private keys are never part of an answer.
+
+## Authorities
+
+| Provider | List | Issue | Renew | Revoke | Verified against |
+| --- | --- | --- | --- | --- | --- |
+| `digicert` | yes | yes | yes | yes | Recorded answers built from the vendor documentation |
+| `venafi` | yes | yes | yes | yes | Recorded answers built from the vendor documentation, and a slow local server |
+| `vault-pki` | yes | yes | yes | yes | A real Vault server |
+| `acme` | no | yes | yes | yes | Pebble, the ACME test server, with refused nonces |
+| `acm` | yes | `certmesh acm request` | by AWS | no | The `moto` simulator |
+| `acm-pca` | no | yes | yes | yes | Recorded answers |
+
+There is no public sandbox for DigiCert and Venafi. Try them against your own test instance before you
+rely on them.
 
 ## Configuration
 
-Configuration is layered (lowest to highest precedence):
+Settings live in one YAML file or in the environment, and secrets only in the environment or in mounted
+files. A setting that does not exist or has a wrong type stops certmesh, with its name and a suggestion.
 
-1. **Built-in defaults** -- sensible defaults for all settings
-2. **YAML config file** -- `config/config.yaml` or `--config PATH`
-3. **`CM_*` environment variables** -- override any setting
-
-```bash
-# Use a .env file
-certmesh --env-file .env digicert list
-
-# Override log level
-certmesh --log-level DEBUG acm list
-```
-
-See [`config/config.yaml`](config/config.yaml) for the full annotated reference and [`.env.example`](.env.example) for all environment variables.
-
-### Authentication
-
-| Provider | Method |
-|----------|--------|
-| **Vault** | AppRole (default), LDAP, or AWS IAM |
-| **DigiCert** | API key from `CM_DIGICERT_API_KEY` or Vault KV |
-| **Venafi** | OAuth2 or LDAP; credentials from `CM_VENAFI_USERNAME`/`CM_VENAFI_PASSWORD` or Vault KV |
-| **AWS ACM** | Standard boto3 credential chain (IAM role, env vars, `~/.aws/credentials`) |
-
-Credentials are resolved env-first, Vault-fallback. Vault is only contacted when needed.
-
-## CLI Reference
-
-Exit codes: `0` = success, `1` = config/auth error, `2` = cert operation error, `3` = unexpected error.
-
-### DigiCert CertCentral
-
-```bash
-certmesh digicert list     [--status TEXT] [--limit INT]
-certmesh digicert search   [--cn TEXT] [--serial TEXT] [--status TEXT] [--product TEXT]
-certmesh digicert describe --cert-id INT
-certmesh digicert order    --cn TEXT [--san TEXT ...]
-certmesh digicert download --cert-id INT --key-file PATH
-certmesh digicert revoke   --cert-id INT|--order-id INT [--reason CHOICE] [--comments TEXT]
-certmesh digicert duplicate --order-id INT --csr-file PATH [--cn TEXT] [--san TEXT ...]
-```
-
-### Venafi TPP
-
-```bash
-certmesh venafi list       [--limit INT] [--offset INT]
-certmesh venafi search     [--cn TEXT] [--san TEXT]
-certmesh venafi describe   --guid TEXT
-certmesh venafi request    --policy-dn TEXT --cn TEXT [--san TEXT ...] [--client-csr]
-certmesh venafi renew      --guid TEXT
-certmesh venafi renew-bulk --guid-file PATH
-certmesh venafi revoke     --dn TEXT|--thumbprint TEXT [--reason INT] [--disable]
-certmesh venafi download   --guid TEXT
-```
-
-### HashiCorp Vault PKI
-
-```bash
-certmesh vault-pki issue   --cn TEXT [--san TEXT ...] [--ip-san TEXT ...] [--ttl TEXT] [--output-dir PATH]
-certmesh vault-pki sign    --cn TEXT --csr-file PATH [--san TEXT ...] [--ttl TEXT] [--output-dir PATH]
-certmesh vault-pki list
-certmesh vault-pki read    --serial TEXT
-certmesh vault-pki revoke  --serial TEXT
-```
-
-### AWS ACM (Public Certificates)
-
-```bash
-certmesh acm request           --cn TEXT [--san TEXT ...] [--validation DNS|EMAIL] [--key-algorithm TEXT] [--region TEXT]
-certmesh acm list              [--status TEXT ...] [--region TEXT]
-certmesh acm describe          --arn TEXT [--region TEXT]
-certmesh acm export            --arn TEXT --passphrase [--output-dir PATH] [--region TEXT]
-certmesh acm renew             --arn TEXT [--region TEXT]
-certmesh acm delete            --arn TEXT [--region TEXT]
-certmesh acm validation-records --arn TEXT [--region TEXT]
-certmesh acm wait              --arn TEXT [--region TEXT]
-```
-
-### AWS ACM Private CA
-
-```bash
-certmesh acm-pca issue   --ca-arn TEXT --csr-file PATH [--validity-days INT] [--signing-algorithm TEXT] [--region TEXT]
-certmesh acm-pca get     --ca-arn TEXT --cert-arn TEXT [--region TEXT]
-certmesh acm-pca revoke  --ca-arn TEXT --cert-arn TEXT --cert-serial TEXT [--reason CHOICE] [--region TEXT]
-certmesh acm-pca list    --ca-arn TEXT [--region TEXT]
-```
-
-### Config Management
-
-```bash
-certmesh config show       # Display effective merged config (secrets redacted)
-certmesh config validate   # Validate config; exits 0 on success, 1 on failure
-```
-
-## Architecture
-
-```
-certmesh/
-  cli.py               -- Click CLI (entry point: certmesh.cli:cli)
-  settings.py           -- Layered config: defaults -> YAML -> env vars
-  credentials.py        -- Env-first, Vault-fallback secret resolution
-  vault_client.py       -- Vault auth + KV v2 + PKI engine
-  digicert_client.py    -- DigiCert CertCentral API v2
-  venafi_client.py      -- Venafi TPP API (OAuth2 + LDAP)
-  acm_client.py         -- AWS ACM + ACM-PCA (boto3)
-  certificate_utils.py  -- Key gen, CSR, PKCS#12, bundle assembly, persistence
-  circuit_breaker.py    -- Thread-safe CLOSED/OPEN/HALF_OPEN state machine
-  exceptions.py         -- Full exception hierarchy
-```
-
-### Certificate Output
-
-Issued certificates can be persisted to:
-
-- **Filesystem** -- PEM files with private keys written mode `0600`
-- **Vault KV v2** -- certificate material stored as a versioned secret
-- **Both** -- simultaneous filesystem + Vault storage
-
-Configured per-provider via `output.destination` (`filesystem`, `vault`, or `both`).
+* [Configuration reference](docs/configuration.md)
+* [Command reference](docs/commands.md)
+* [Example file](examples/certmesh.yaml)
+* [Migration from version 3](docs/migration.md)
+* [Design and reasoning](docs/rfc/0001-reliability-and-resilience.md)
 
 ## Development
 
-```bash
-# Clone and install
-git clone https://github.com/api-py/certmesh.git
-cd certmesh
-python -m venv .venv && source .venv/bin/activate
-pip install -e ".[dev]"
-
-# Run tests
-pytest -v --cov=certmesh
-
-# Lint and format
-ruff check src/ tests/
-ruff format src/ tests/
+```console
+uv sync
+uv run pytest
+uv run ruff check . && uv run mypy
 ```
 
-### Test Suite
-
-- **398 tests** across 10 test modules
-- **87%+ coverage** (80% minimum enforced in CI)
-- Tests use `pytest`, `pytest-mock`, `responses`, `moto`, and `freezegun`
-
-### CI
-
-GitHub Actions runs on every push and PR:
-
-| Job | Matrix | Description |
-|-----|--------|-------------|
-| **lint** | Python 3.10 - 3.14 | `ruff check` + `ruff format --check` |
-| **test** | Python 3.10 - 3.14 | `pytest` with coverage |
-| **build** | Python 3.12 | `python -m build` |
-
-## License
-
-MIT -- see [LICENSE](LICENSE) for details.
+[CONTRIBUTING.md](CONTRIBUTING.md) explains the conventions, [SECURITY.md](SECURITY.md) how to report a
+vulnerability. certmesh is released under the [MIT license](LICENSE).

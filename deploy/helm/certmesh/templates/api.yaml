@@ -1,0 +1,59 @@
+{{- if .Values.api.enabled }}
+{{- $name := printf "%s-api" (include "certmesh.fullname" .) }}
+{{- $api := .Values.config.api | default dict }}
+{{- $auth := $api.auth | default dict }}
+{{- if not (and $auth.issuer $auth.audience) }}
+{{- fail "api.enabled needs config.api.auth.issuer and config.api.auth.audience" }}
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "certmesh.labels" . | nindent 4 }}
+    app.kubernetes.io/component: api
+spec:
+  replicas: {{ .Values.api.replicas }}
+  strategy:
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      {{- include "certmesh.selector" . | nindent 6 }}
+      app.kubernetes.io/component: api
+  template:
+    {{- include "certmesh.pod" (dict "root" . "component" "api" "args" (list "serve") "resources" .Values.api.resources "gracePeriod" .Values.api.terminationGracePeriodSeconds "apiPort" ($api.port | default 8080 | int) "metricsPort" ($api.metrics_port | default 9090 | int)) | nindent 4 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "certmesh.labels" . | nindent 4 }}
+    app.kubernetes.io/component: api
+spec:
+  type: {{ .Values.api.service.type }}
+  selector:
+    {{- include "certmesh.selector" . | nindent 4 }}
+    app.kubernetes.io/component: api
+  ports:
+    - name: http
+      port: {{ .Values.api.service.port }}
+      targetPort: api
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "certmesh.labels" . | nindent 4 }}
+    app.kubernetes.io/component: api
+spec:
+  maxUnavailable: 1
+  unhealthyPodEvictionPolicy: AlwaysAllow
+  selector:
+    matchLabels:
+      {{- include "certmesh.selector" . | nindent 6 }}
+      app.kubernetes.io/component: api
+{{- end }}

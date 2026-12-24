@@ -1,0 +1,154 @@
+"""Deployment files are checked against the services that will read them."""
+
+from __future__ import annotations
+
+import json
+import runpy
+import shutil
+import subprocess
+from pathlib import Path
+
+import botocore.session
+import pytest
+import yaml
+from botocore.validate import ParamValidator
+
+from certmesh import renewal
+from certmesh.config import ENV_KEYS, SECRET_NAMES, load_settings
+from tests.helpers import FakeProvider, app_for
+
+ROOT = Path(__file__).parents[2]
+CHART = ROOT / "deploy/helm/certmesh"
+ECS = ROOT / "deploy/ecs"
+API = {"config": {"api": {"auth": {"issuer": "https://id.example", "audience": "certmesh"}}}}
+
+
+@pytest.mark.parametrize(
+    ("name", "service", "operation"),
+    [
+        ("renew-task.json", "ecs", "RegisterTaskDefinition"),
+        ("api-task.json", "ecs", "RegisterTaskDefinition"),
+        ("renew-schedule.json", "scheduler", "CreateSchedule"),
+    ],
+)
+def test_ecs_files_match_the_service_model(name: str, service: str, operation: str):
+    model = botocore.session.get_session().get_service_model(service)
+    shape = model.operation_model(operation).input_shape
+    report = ParamValidator().validate(json.loads((ECS / name).read_text()), shape)
+    assert not report.has_errors(), report.generate_report()
+
+
+@pytest.mark.parametrize("name", ["renew-task.json", "api-task.json"])
+def test_ecs_tasks_use_valid_settings(name: str):
+    [container] = json.loads((ECS / name).read_text())["containerDefinitions"]
+    environ = {item["name"]: item["value"] for item in container["environment"]}
+    assert set(environ) <= set(ENV_KEYS)
+    assert {item["name"] for item in container["secrets"]} <= set(SECRET_NAMES)
+    assert load_settings(environ=environ).state.backend == "secrets_manager"
+    assert container["readonlyRootFilesystem"]
+
+
+def test_example_configuration_is_valid():
+    settings = load_settings(ROOT / "examples/certmesh.yaml", {})
+    assert settings.venafi.read_timeout_seconds == 180
+
+
+def test_python_example(tmp_path, clock, authority, monkeypatch):
+    """The program from the README issues, does nothing, then renews."""
+    fake = FakeProvider(authority, now=clock.runtime().now)
+    app = app_for(tmp_path, clock, provider=fake.provider())
+    example = runpy.run_path(str(ROOT / "examples/renew_in_python.py"))
+    main = example["main"]
+    monkeypatch.setitem(main.__globals__, "open_app", lambda _settings: app)
+    monkeypatch.setattr("signal.signal", lambda *_args: None)
+    assert main(["a.example"]) == 0
+    assert main(["a.example"]) == 0
+    assert len(fake.submissions) == 1
+    clock.seconds += 61 * 86_400
+    assert main(["a.example"]) == 0
+    assert len(fake.submissions) == 2
+    assert len(renewal.inventory(app.store())) == 1
+
+
+# ------------------------------------------------------------------------ helm
+
+
+def render(tmp_path: Path, *values: dict, fails: bool = False) -> list[dict] | str:
+    helm = shutil.which("helm")
+    if helm is None:
+        import os
+
+        if os.environ.get("REQUIRE_INTEGRATION"):
+            pytest.fail("helm is not installed")
+        pytest.skip("helm is not installed")
+    files = []
+    for number, content in enumerate(values):
+        path = tmp_path / f"{number}.yaml"
+        path.write_text(yaml.safe_dump(content))
+        files.append(f"--values={path}")
+    done = subprocess.run(
+        [helm, "template", "r", str(CHART), "--kube-version=1.35.0", *files],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert (done.returncode != 0) is fails, done.stderr
+    return done.stderr if fails else [doc for doc in yaml.safe_load_all(done.stdout) if doc]
+
+
+def pods(documents: list[dict]) -> list[dict]:
+    found = []
+    for document in documents:
+        spec = document.get("spec", {})
+        spec = spec.get("jobTemplate", {}).get("spec", spec)
+        if "template" in spec:
+            found.append(spec["template"]["spec"])
+    return found
+
+
+def test_chart_with_everything(tmp_path):
+    documents = render(
+        tmp_path,
+        API,
+        {"api": {"enabled": True}, "existingSecrets": ["s"], "podLabels": {"team": "x"}},
+    )
+    assert sorted(document["kind"] for document in documents) == [
+        "ConfigMap",
+        "CronJob",
+        "Deployment",
+        "NetworkPolicy",
+        "PodDisruptionBudget",
+        "Service",
+        "ServiceAccount",
+    ]
+    assert len(pods(documents)) == 2
+    for pod in pods(documents):
+        [container] = pod["containers"]
+        assert pod["securityContext"]["runAsNonRoot"]
+        assert container["securityContext"]["readOnlyRootFilesystem"]
+        assert container["securityContext"]["capabilities"] == {"drop": ["ALL"]}
+        assert container["envFrom"] == [{"secretRef": {"name": "s"}}]
+
+
+def test_chart_configuration_is_what_certmesh_accepts(tmp_path):
+    documents = render(tmp_path, API, {"config": {"venafi": {"read_timeout_seconds": 240}}})
+    [config] = [item for item in documents if item["kind"] == "ConfigMap"]
+    path = tmp_path / "certmesh.yaml"
+    path.write_text(config["data"]["certmesh.yaml"])
+    settings = load_settings(path, {})
+    assert settings.venafi.read_timeout_seconds == 240
+    assert settings.state.backend == "vault"
+
+
+def test_chart_refuses_mistakes(tmp_path):
+    assert "auth.issuer" in render(tmp_path, {"api": {"enabled": True}}, fails=True)
+    assert "replica" in render(tmp_path, {"api": {"replica": 3}}, fails=True)
+
+
+def test_versions_agree():
+    chart = yaml.safe_load((CHART / "Chart.yaml").read_text())
+    project = (ROOT / "pyproject.toml").read_text()
+    assert f'version = "{chart["version"]}"' in project
+    assert chart["version"] == chart["appVersion"]
+    for name in ("renew-task.json", "api-task.json"):
+        assert f"certmesh:{chart['version']}" in (ECS / name).read_text()
