@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -45,17 +45,17 @@ class TestConvertToSeconds:
 
 class TestShouldRenew:
     def test_cert_expiring_within_window(self):
-        not_after = datetime.now(timezone.utc) + timedelta(days=20)
+        not_after = datetime.now(UTC) + timedelta(days=20)
         policy = RenewalPolicy(before_expiry=30, unit="day")
         assert should_renew(not_after, policy) is True
 
     def test_cert_not_expiring(self):
-        not_after = datetime.now(timezone.utc) + timedelta(days=60)
+        not_after = datetime.now(UTC) + timedelta(days=60)
         policy = RenewalPolicy(before_expiry=30, unit="day")
         assert should_renew(not_after, policy) is False
 
     def test_cert_already_expired(self):
-        not_after = datetime.now(timezone.utc) - timedelta(days=1)
+        not_after = datetime.now(UTC) - timedelta(days=1)
         policy = RenewalPolicy(before_expiry=30, unit="day")
         assert should_renew(not_after, policy) is True
 
@@ -65,22 +65,22 @@ class TestShouldRenew:
 
     def test_naive_datetime_treated_as_utc(self):
         # Naive datetime (no tzinfo) should be treated as UTC
-        not_after = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(days=20)
+        not_after = datetime.now(UTC).replace(tzinfo=None) + timedelta(days=20)
         policy = RenewalPolicy(before_expiry=30, unit="day")
         assert should_renew(not_after, policy) is True
 
     def test_hour_unit(self):
-        not_after = datetime.now(timezone.utc) + timedelta(hours=5)
+        not_after = datetime.now(UTC) + timedelta(hours=5)
         policy = RenewalPolicy(before_expiry=12, unit="hour")
         assert should_renew(not_after, policy) is True
 
     def test_hour_unit_not_expiring(self):
-        not_after = datetime.now(timezone.utc) + timedelta(hours=24)
+        not_after = datetime.now(UTC) + timedelta(hours=24)
         policy = RenewalPolicy(before_expiry=12, unit="hour")
         assert should_renew(not_after, policy) is False
 
     def test_exact_boundary(self):
-        not_after = datetime.now(timezone.utc) + timedelta(days=30)
+        not_after = datetime.now(UTC) + timedelta(days=30)
         policy = RenewalPolicy(before_expiry=30, unit="day")
         # At exactly 30 days, remaining == threshold, should renew (<=)
         assert should_renew(not_after, policy) is True
@@ -113,7 +113,7 @@ class TestRenewalResult:
             provider="acm",
             identifier="arn:aws:acm:...",
             common_name="test.example.com",
-            not_after=datetime.now(timezone.utc),
+            not_after=datetime.now(UTC),
             needs_renewal=True,
             renewed=False,
         )
@@ -163,7 +163,7 @@ class TestParseIsoDatetime:
     def test_naive_datetime_gets_utc(self):
         dt = _parse_iso_datetime("2025-06-01T12:00:00")
         assert dt is not None
-        assert dt.tzinfo == timezone.utc
+        assert dt.tzinfo == UTC
 
 
 class TestCheckDigicert:
@@ -191,7 +191,7 @@ class TestCheckDigicert:
         assert results == []
 
     def test_cert_not_expiring(self):
-        future = (datetime.now(timezone.utc) + timedelta(days=90)).strftime("%Y-%m-%d")
+        future = (datetime.now(UTC) + timedelta(days=90)).strftime("%Y-%m-%d")
         summary = self._make_summary(1, 100, "example.com", future)
         cfg = {"digicert": {"base_url": "https://example.com"}}
         with patch(
@@ -204,7 +204,7 @@ class TestCheckDigicert:
         assert results[0].renewed is False
 
     def test_cert_expiring_dry_run(self):
-        soon = (datetime.now(timezone.utc) + timedelta(days=10)).strftime("%Y-%m-%d")
+        soon = (datetime.now(UTC) + timedelta(days=10)).strftime("%Y-%m-%d")
         summary = self._make_summary(1, 100, "example.com", soon)
         cfg = {"digicert": {"base_url": "https://example.com"}}
         with patch(
@@ -217,7 +217,7 @@ class TestCheckDigicert:
         assert results[0].renewed is False  # dry_run=True → no renewal action
 
     def test_cert_expiring_renews(self):
-        soon = (datetime.now(timezone.utc) + timedelta(days=10)).strftime("%Y-%m-%d")
+        soon = (datetime.now(UTC) + timedelta(days=10)).strftime("%Y-%m-%d")
         summary = self._make_summary(1, 100, "example.com", soon)
         cfg = {"digicert": {"base_url": "https://example.com", "certificate": {"key_size": 2048}}}
         with (
@@ -246,7 +246,7 @@ class TestCheckDigicert:
         assert results[0].needs_renewal is False
 
     def test_renewal_failure_records_error(self):
-        soon = (datetime.now(timezone.utc) + timedelta(days=10)).strftime("%Y-%m-%d")
+        soon = (datetime.now(UTC) + timedelta(days=10)).strftime("%Y-%m-%d")
         summary = self._make_summary(1, 100, "example.com", soon)
         cfg = {"digicert": {"base_url": "https://example.com", "certificate": {"key_size": 2048}}}
         with (
@@ -292,7 +292,7 @@ class TestCheckVenafi:
         mock_session.close.assert_called_once()
 
     def test_cert_not_expiring(self):
-        future = (datetime.now(timezone.utc) + timedelta(days=90)).isoformat()
+        future = (datetime.now(UTC) + timedelta(days=90)).isoformat()
         summary = self._make_summary("abc-123", "\\VED\\Policy\\test.example.com", future)
         cfg = {"venafi": {"base_url": "https://venafi.example.com", "auth_method": "oauth"}}
         mock_session = MagicMock()
@@ -305,7 +305,7 @@ class TestCheckVenafi:
         mock_session.close.assert_called_once()
 
     def test_cert_expiring_dry_run(self):
-        soon = (datetime.now(timezone.utc) + timedelta(days=5)).isoformat()
+        soon = (datetime.now(UTC) + timedelta(days=5)).isoformat()
         summary = self._make_summary("abc-123", "\\VED\\Policy\\test.example.com", soon)
         cfg = {"venafi": {"base_url": "https://venafi.example.com", "auth_method": "oauth"}}
         mock_session = MagicMock()
@@ -318,7 +318,7 @@ class TestCheckVenafi:
         assert results[0].renewed is False
 
     def test_cert_expiring_renews(self):
-        soon = (datetime.now(timezone.utc) + timedelta(days=5)).isoformat()
+        soon = (datetime.now(UTC) + timedelta(days=5)).isoformat()
         summary = self._make_summary("abc-123", "\\VED\\Policy\\test.example.com", soon)
         cfg = {"venafi": {"base_url": "https://venafi.example.com", "auth_method": "oauth"}}
         mock_session = MagicMock()
@@ -373,10 +373,8 @@ class TestCheckVaultPKI:
             .issuer_name(issuer)
             .public_key(key.public_key())
             .serial_number(x509.random_serial_number())
-            .not_valid_before(dt.datetime.now(dt.timezone.utc))
-            .not_valid_after(
-                dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=days_until_expiry)
-            )
+            .not_valid_before(dt.datetime.now(dt.UTC))
+            .not_valid_after(dt.datetime.now(dt.UTC) + dt.timedelta(days=days_until_expiry))
             .sign(key, hashes.SHA256())
         )
         return cert.public_bytes(serialization.Encoding.PEM).decode()
@@ -535,10 +533,8 @@ class TestCheckLetsEncrypt:
             .issuer_name(issuer)
             .public_key(key.public_key())
             .serial_number(x509.random_serial_number())
-            .not_valid_before(dt.datetime.now(dt.timezone.utc))
-            .not_valid_after(
-                dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=days_until_expiry)
-            )
+            .not_valid_before(dt.datetime.now(dt.UTC))
+            .not_valid_after(dt.datetime.now(dt.UTC) + dt.timedelta(days=days_until_expiry))
             .sign(key, hashes.SHA256())
         )
         cert_pem = cert.public_bytes(serialization.Encoding.PEM)

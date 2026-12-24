@@ -34,11 +34,8 @@ from typing import Any
 
 try:
     __version__ = version("certmesh")
-except PackageNotFoundError:
-    try:
-        from certmesh._version import __version__  # type: ignore[no-redef]
-    except ImportError:
-        __version__ = "0.0.0.dev0"
+except PackageNotFoundError:  # running from a source tree that is not installed
+    __version__ = "0.0.0"
 
 JsonDict = dict[str, Any]
 """Alias for JSON-compatible dictionaries used throughout certmesh."""

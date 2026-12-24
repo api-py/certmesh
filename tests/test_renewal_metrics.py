@@ -5,7 +5,7 @@ Tests for certmesh.renewal_metrics — Prometheus Pushgateway integration.
 from __future__ import annotations
 
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -17,7 +17,7 @@ from certmesh.renewal_metrics import _push, push_renewal_metrics
 # Helpers
 # ---------------------------------------------------------------------------
 
-_NOW = datetime(2026, 3, 24, 12, 0, 0, tzinfo=timezone.utc)
+_NOW = datetime(2026, 3, 24, 12, 0, 0, tzinfo=UTC)
 
 
 def _make_result(
@@ -183,7 +183,7 @@ def test_cert_expiry_seconds_populated(mock_push: MagicMock) -> None:
 
     mock_push.side_effect = capture
 
-    expiry = datetime.now(timezone.utc) + timedelta(days=10)
+    expiry = datetime.now(UTC) + timedelta(days=10)
     result = _make_result(common_name="my.cert.com", not_after=expiry)
     _push([result], "http://gw:9091", "certmesh-renewal")
 

@@ -32,7 +32,7 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -112,7 +112,7 @@ class LogCapture(logging.Handler):
 
     def emit(self, record: logging.LogRecord) -> None:
         try:
-            ts = datetime.fromtimestamp(record.created, tz=timezone.utc).isoformat()
+            ts = datetime.fromtimestamp(record.created, tz=UTC).isoformat()
             extra: dict[str, Any] = {}
             # Capture structured extra fields added via logger.info(..., extra={...})
             for key in ("provider", "cert_id", "subject", "error", "key", "bucket", "path"):
@@ -228,7 +228,7 @@ class LogStore:
             self._last_flush = time.monotonic()
             return
 
-        now = datetime.now(tz=timezone.utc)
+        now = datetime.now(tz=UTC)
         key = (
             f"{self._config.prefix.rstrip('/')}/logs/"
             f"{now.strftime('%Y/%m/%d')}/"
@@ -338,7 +338,7 @@ class LogStore:
                 if search and search.lower() not in json.dumps(entry, default=str).lower():
                     continue
                 results.append(entry)
-        except Exception:  # noqa: BLE001
+        except Exception:
             logger.debug("Failed to parse S3 log object", extra={"key": key}, exc_info=True)
 
     def query_s3(

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -229,7 +229,7 @@ class TestDescribeCertificate:
         mock_client = MagicMock()
         mock_build.return_value = mock_client
 
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         mock_client.describe_certificate.return_value = {
             "Certificate": {
                 "CertificateArn": _SAMPLE_CERT_ARN,

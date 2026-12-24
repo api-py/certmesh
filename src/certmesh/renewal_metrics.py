@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import logging
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from prometheus_client import CollectorRegistry, Gauge, push_to_gateway
@@ -64,7 +64,7 @@ def _push(
     """Internal push — may raise; callers must handle exceptions."""
     registry = CollectorRegistry()
     now = time.time()
-    now_dt = datetime.fromtimestamp(now, tz=timezone.utc)
+    now_dt = datetime.fromtimestamp(now, tz=UTC)
 
     # ------------------------------------------------------------------
     # Job-level timestamps
@@ -131,7 +131,7 @@ def _push(
             continue
         not_after = result.not_after
         if not_after.tzinfo is None:
-            not_after = not_after.replace(tzinfo=timezone.utc)
+            not_after = not_after.replace(tzinfo=UTC)
         remaining = (not_after - now_dt).total_seconds()
         g_expiry.labels(provider=result.provider, common_name=result.common_name).set(remaining)
 

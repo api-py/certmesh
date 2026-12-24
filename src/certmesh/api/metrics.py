@@ -52,7 +52,7 @@ CIRCUIT_BREAKER_STATE = Gauge(
 
 
 @contextmanager
-def track_cert_op(provider: str, operation: str) -> Generator[None, None, None]:
+def track_cert_op(provider: str, operation: str) -> Generator[None]:
     """Track a certificate operation, incrementing success/error metrics.
 
     Usage::

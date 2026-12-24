@@ -48,7 +48,7 @@ async def readiness(request: Request) -> ReadinessResponse:
             else:
                 checks.vault = "unauthenticated"
                 overall = "degraded"
-        except Exception:  # noqa: BLE001 - health probe; any failure → degraded
+        except Exception:
             logger.debug("Vault health check failed", exc_info=True)
             checks.vault = "unreachable"
             overall = "degraded"
@@ -92,7 +92,7 @@ def _get_cached_aws_status() -> str:
             sts = boto3.client("sts")
             sts.get_caller_identity()
             _sts_cache_result = "ok"
-        except Exception:  # noqa: BLE001 - health probe; any failure → unavailable
+        except Exception:
             logger.debug("AWS STS health check failed", exc_info=True)
             _sts_cache_result = "unavailable"
 

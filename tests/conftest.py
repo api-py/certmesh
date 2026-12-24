@@ -186,10 +186,8 @@ def self_signed_cert_pem(rsa_private_key: rsa.RSAPrivateKey) -> bytes:
         .issuer_name(issuer)
         .public_key(rsa_private_key.public_key())
         .serial_number(x509.random_serial_number())
-        .not_valid_before(datetime.datetime.now(datetime.timezone.utc))
-        .not_valid_after(
-            datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=365)
-        )
+        .not_valid_before(datetime.datetime.now(datetime.UTC))
+        .not_valid_after(datetime.datetime.now(datetime.UTC) + datetime.timedelta(days=365))
         .sign(rsa_private_key, hashes.SHA256())
     )
     return cert.public_bytes(serialization.Encoding.PEM)
@@ -227,10 +225,8 @@ def expired_cert_pem(rsa_private_key: rsa.RSAPrivateKey) -> bytes:
         .issuer_name(issuer)
         .public_key(rsa_private_key.public_key())
         .serial_number(x509.random_serial_number())
-        .not_valid_before(
-            datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=365)
-        )
-        .not_valid_after(datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=1))
+        .not_valid_before(datetime.datetime.now(datetime.UTC) - datetime.timedelta(days=365))
+        .not_valid_after(datetime.datetime.now(datetime.UTC) - datetime.timedelta(days=1))
         .sign(rsa_private_key, hashes.SHA256())
     )
     return cert.public_bytes(serialization.Encoding.PEM)
@@ -258,10 +254,8 @@ def ca_cert_pem(ca_key: rsa.RSAPrivateKey) -> bytes:
         .issuer_name(issuer)
         .public_key(ca_key.public_key())
         .serial_number(x509.random_serial_number())
-        .not_valid_before(datetime.datetime.now(datetime.timezone.utc))
-        .not_valid_after(
-            datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=3650)
-        )
+        .not_valid_before(datetime.datetime.now(datetime.UTC))
+        .not_valid_after(datetime.datetime.now(datetime.UTC) + datetime.timedelta(days=3650))
         .add_extension(
             x509.BasicConstraints(ca=True, path_length=None),
             critical=True,
@@ -292,10 +286,8 @@ def ca_signed_cert_pem(
         .issuer_name(ca_cert.subject)
         .public_key(rsa_private_key.public_key())
         .serial_number(x509.random_serial_number())
-        .not_valid_before(datetime.datetime.now(datetime.timezone.utc))
-        .not_valid_after(
-            datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=365)
-        )
+        .not_valid_before(datetime.datetime.now(datetime.UTC))
+        .not_valid_after(datetime.datetime.now(datetime.UTC) + datetime.timedelta(days=365))
         .sign(ca_key, hashes.SHA256())
     )
     return cert.public_bytes(serialization.Encoding.PEM)
@@ -339,10 +331,8 @@ def intermediate_cert_pem(
         .issuer_name(ca_cert.subject)
         .public_key(intermediate_key.public_key())
         .serial_number(x509.random_serial_number())
-        .not_valid_before(datetime.datetime.now(datetime.timezone.utc))
-        .not_valid_after(
-            datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=1825)
-        )
+        .not_valid_before(datetime.datetime.now(datetime.UTC))
+        .not_valid_after(datetime.datetime.now(datetime.UTC) + datetime.timedelta(days=1825))
         .add_extension(
             x509.BasicConstraints(ca=True, path_length=0),
             critical=True,
@@ -373,10 +363,8 @@ def leaf_from_intermediate_pem(
         .issuer_name(intermediate_cert.subject)
         .public_key(rsa_private_key.public_key())
         .serial_number(x509.random_serial_number())
-        .not_valid_before(datetime.datetime.now(datetime.timezone.utc))
-        .not_valid_after(
-            datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=365)
-        )
+        .not_valid_before(datetime.datetime.now(datetime.UTC))
+        .not_valid_after(datetime.datetime.now(datetime.UTC) + datetime.timedelta(days=365))
         .sign(intermediate_key, hashes.SHA256())
     )
     return cert.public_bytes(serialization.Encoding.PEM)

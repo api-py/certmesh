@@ -11,7 +11,7 @@ from __future__ import annotations
 import logging
 import os
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -71,9 +71,9 @@ def should_renew(not_after: datetime | None, policy: RenewalPolicy) -> bool:
     if not_after is None:
         return False
     threshold_seconds = _convert_to_seconds(policy.before_expiry, policy.unit)
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     if not_after.tzinfo is None:
-        not_after = not_after.replace(tzinfo=timezone.utc)
+        not_after = not_after.replace(tzinfo=UTC)
     remaining = (not_after - now).total_seconds()
     return remaining <= threshold_seconds
 
@@ -268,7 +268,7 @@ def _parse_iso_datetime(date_str: str) -> datetime | None:
         )
         return None
     if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
+        dt = dt.replace(tzinfo=UTC)
     return dt
 
 
