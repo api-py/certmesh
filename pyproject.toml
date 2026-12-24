@@ -1,12 +1,12 @@
 [build-system]
-requires = ["hatchling>=1.27"]
+requires = ["hatchling>=1.27", "hatch-fancy-pypi-readme>=25.1"]
 build-backend = "hatchling.build"
 
 [project]
 name = "certmesh"
 version = "4.0.0"
-description = "Multi-provider TLS certificate lifecycle management — DigiCert, Venafi TPP, Vault PKI, ACM, Let's Encrypt"
-readme = "README.md"
+description = "Issue, deliver and renew TLS certificates from DigiCert, Venafi, Vault, AWS and ACME authorities"
+dynamic = ["readme"]
 license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.13"
@@ -102,11 +102,24 @@ dev = [
 # ---------------------------------------------------------------------------
 # hatch
 # ---------------------------------------------------------------------------
+[tool.hatch.metadata.hooks.fancy-pypi-readme]
+content-type = "text/markdown"
+fragments = [{ path = "README.md" }]
+
+# PyPI shows the README outside of the repository, so links must be absolute.
+[[tool.hatch.metadata.hooks.fancy-pypi-readme.substitutions]]
+pattern = '!\[(.+?)\]\((docs/[^)]+)\)'
+replacement = '![\1](https://raw.githubusercontent.com/api-py/certmesh/main/\2)'
+
+[[tool.hatch.metadata.hooks.fancy-pypi-readme.substitutions]]
+pattern = '\]\(((?!https?://)[^)]+)\)'
+replacement = '](https://github.com/api-py/certmesh/blob/main/\1)'
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/certmesh"]
 
 [tool.hatch.build.targets.sdist]
-include = ["/src/certmesh", "/tests", "/README.md", "/LICENSE", "/pyproject.toml"]
+include = ["/src/certmesh", "/README.md", "/CHANGELOG.md", "/LICENSE", "/pyproject.toml"]
 
 # ---------------------------------------------------------------------------
 # ruff
