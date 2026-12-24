@@ -14,7 +14,7 @@ from typing import Any
 import jwt
 
 from certmesh.config import ApiAuthSection
-from certmesh.errors import AuthenticationError, CertmeshError, ConfigurationError
+from certmesh.errors import AuthenticationError, CertmeshError, ConfigurationError, TransientError
 from certmesh.resilience import Runtime, time_limit
 from certmesh.transport import Send, json_object
 
@@ -65,6 +65,7 @@ def _key_source(
     refreshing = threading.Lock()
     keys: Keys = {}
     fetched_at = tried_at = -math.inf
+    reachable = False
 
     def outdated(identifier: str) -> bool:
         now = runtime.monotonic()
@@ -72,7 +73,7 @@ def _key_source(
         return rested and (now - fetched_at >= settings.keys_ttl_seconds or identifier not in keys)
 
     def refresh() -> None:
-        nonlocal keys, fetched_at, tried_at
+        nonlocal keys, fetched_at, tried_at, reachable
         started = runtime.monotonic()
         try:
             with time_limit(started + settings.keys_refresh_seconds):
@@ -83,8 +84,9 @@ def _key_source(
                         "the identity provider names no https address for its keys"
                     )
                 keys = _parse(json_object(send("GET", address)))
-                fetched_at = started
+                fetched_at, reachable = started, True
         except CertmeshError as exc:
+            reachable = False
             logger.warning("signing keys unavailable", extra={"reason": str(exc)})
         finally:
             tried_at = runtime.monotonic()
@@ -100,7 +102,10 @@ def _key_source(
                 refreshing.release()
         found = keys.get(identifier)
         stale = runtime.monotonic() - fetched_at > settings.keys_max_stale_seconds
-        if found is None or stale:
+        if stale or (found is None and not reachable):
+            # Not the fault of the token. A refusal could make a client give up its request.
+            raise TransientError("the signing keys of the identity provider are unavailable")
+        if found is None:
             raise AuthenticationError("the token is signed with an unknown key")
         return found
 

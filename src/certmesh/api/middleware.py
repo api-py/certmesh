@@ -20,6 +20,7 @@ Asgi = Callable[[Scope, Receive, Send], Awaitable[None]]
 
 logger = logging.getLogger(__name__)
 
+METHODS = frozenset({"DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT"})
 PROBES = frozenset({"/healthz", "/readyz"})
 
 REQUEST_ID = re.compile(rb"[A-Za-z0-9._-]{8,128}")
@@ -68,14 +69,16 @@ def observe(app: Asgi, registry: CollectorRegistry) -> Asgi:
         finally:
             elapsed = time.perf_counter() - started
             route = getattr(scope.get("route"), "path", "unmatched")
-            requests.labels(scope["method"], route, status).inc()
-            duration.labels(scope["method"], route).observe(elapsed)
+            # Invented methods must not create new time series.
+            method = scope["method"] if scope["method"] in METHODS else "other"
+            requests.labels(method, route, status).inc()
+            duration.labels(method, route).observe(elapsed)
             level = logging.DEBUG if route in PROBES else logging.INFO
             logger.log(
                 level,
                 "request",
                 extra={
-                    "method": scope["method"],
+                    "method": method,
                     "route": route,
                     "status": status,
                     "duration_ms": round(elapsed * 1000, 1),
