@@ -12,7 +12,7 @@ from typing import Any
 from urllib.parse import quote
 
 from certmesh.crypto import csr_fingerprint
-from certmesh.errors import RejectedError, TransientError
+from certmesh.errors import ConfigurationError, RejectedError, TransientError
 from certmesh.models import (
     Certificate,
     CertificateQuery,
@@ -84,6 +84,10 @@ def make_remote_provider(send: Send, name: str) -> Provider:
         }
         send("POST", f"{PREFIX}/revocations", json=body, idempotent=True)
 
+    def check() -> None:
+        if name not in json_object(send("GET", f"{PREFIX}/providers")):
+            raise ConfigurationError(f"provider {name} is not enabled on the server")
+
     def _address(certificate_id: str) -> str:
         return f"{certificates}/{quote(certificate_id, safe=':/')}"
 
@@ -96,6 +100,7 @@ def make_remote_provider(send: Send, name: str) -> Provider:
         find=find,
         download=download,
         revoke=revoke,
+        check=check,
         repeatable=True,
     )
 

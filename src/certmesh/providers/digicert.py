@@ -71,9 +71,16 @@ def make_digicert(
         body = json_object(send("GET", f"/certificate/{_number(certificate_id)}"))
         return _certificate(body, order_id=str(body.get("order_id", "")), status=None)
 
-    def submit(csr_pem: str, request: IssueRequest) -> Submission:
+    def require_product() -> None:
         if not settings.product:
             raise ConfigurationError("digicert.product (CM_DIGICERT_PRODUCT) is not set")
+
+    def check() -> None:
+        require_product()
+        send("GET", "/order/certificate", params={"limit": 1})
+
+    def submit(csr_pem: str, request: IssueRequest) -> Submission:
+        require_product()
         body: dict[str, Any] = {
             "certificate": {
                 "common_name": request.common_name,
@@ -159,6 +166,7 @@ def make_digicert(
         find=find,
         download=download,
         revoke=revoke,
+        check=check,
         submit_seconds=submit_seconds,
         settle_seconds=settle_seconds,
     )

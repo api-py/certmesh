@@ -15,6 +15,7 @@ from urllib3.exceptions import ConnectTimeoutError, MaxRetryError, NewConnection
 
 from certmesh.errors import (
     AuthenticationError,
+    CertmeshError,
     ConfigurationError,
     NotFoundError,
     NotSentError,
@@ -299,3 +300,22 @@ def test_verify_option():
     assert verify_option(True, "") is True
     assert verify_option(True, "/ca.pem") == "/ca.pem"
     assert verify_option(False, "/ca.pem") is False
+
+
+@pytest.mark.parametrize("status", [401, 403, 404, 409, 422, 429])
+def test_a_refusal_admits_that_an_earlier_attempt_was_unclear(make, status: int):
+    send = make()
+    with responses.RequestsMock() as mock:
+        mock.get(f"{URL}/x", body=requests.ReadTimeout())
+        mock.get(f"{URL}/x", status=status)
+        with pytest.raises(CertmeshError) as caught:
+            send("GET", "/x")
+    assert caught.value.unclear
+
+
+def test_an_answer_that_would_fill_the_memory_is_refused(tmp_path):
+    packed = gzip.compress(b"0" * 40_000_000)
+    head = b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: %d\r\n\r\n"
+    listener, address = serve([head % len(packed), packed], 0)
+    with listener, pytest.raises(TransientError, match="larger than"):
+        real_send(tmp_path, address, 5)("GET", "/x")

@@ -111,6 +111,15 @@ def make_venafi(
         return _certificate({"Guid": certificate_id, **body}, section(body, "CertificateDetails"))
 
     def submit(csr_pem: str, request: IssueRequest) -> Submission:
+        try:
+            return order(csr_pem, request)
+        except RejectedError:
+            # The refusal is certain, so the order may be repeated once its cause is gone.
+            if not heal(request.renewal_of or _expected_dn(settings, request)):
+                raise
+            return order(csr_pem, request)
+
+    def order(csr_pem: str, request: IssueRequest) -> Submission:
         if request.renewal_of:
             answer = json_object(
                 send(
@@ -138,8 +147,22 @@ def make_venafi(
         return Submission(reference, "pending", str(answer.get("Guid") or ""))
 
     def poll(reference: str, csr_pem: str) -> Submission:
+        response = retrieve(reference)
+        body = json_object(response)
+        if response.status_code >= 500:
+            return Submission(reference, "rejected", message=str(body.get("Status", "")))
+        text = _decode(str(body.get("CertificateData") or ""))
+        if response.status_code == 202 or not text:
+            if settings.approve_tickets:
+                approve(reference)
+            return Submission(reference, "pending", message=str(body.get("Status", "")))
+        if not _belongs(text, csr_pem):
+            raise NotFoundError("venafi: the previous certificate is current")
+        return Submission(reference, "issued", pem=text)
+
+    def retrieve(reference: str) -> requests.Response:
         try:
-            response = send(
+            return send(
                 "POST",
                 "/vedsdk/certificates/retrieve",
                 json={"CertificateDN": reference, "Format": "Base64", "IncludeChain": True},
@@ -150,22 +173,15 @@ def make_venafi(
             if "does not exist" not in str(exc):
                 raise
             raise NotFoundError(str(exc)) from exc  # Venafi answers 400, not 404
-        body = json_object(response)
-        if response.status_code >= 500:
-            reset(reference)
-            return Submission(reference, "rejected", message=str(body.get("Status", "")))
-        text = _decode(str(body.get("CertificateData") or ""))
-        if response.status_code == 202 or not text:
-            if settings.approve_tickets:
-                approve(reference)
-            return Submission(reference, "pending", message=str(body.get("Status", "")))
-        if not _belongs(text, csr_pem):
-            return Submission(reference, "pending", message="the previous certificate is current")
-        return Submission(reference, "issued", pem=text)
 
-    def reset(reference: str) -> None:
-        """Clear the error state, because the object refuses new requests until then."""
+    def heal(reference: str) -> bool:
+        """Clear an error state, because the object refuses new requests until then.
+
+        This happens only right before a new request, when nothing is under way any more.
+        """
         try:
+            if retrieve(reference).status_code < 500:
+                return False
             send(
                 "POST",
                 "/vedsdk/certificates/reset",
@@ -174,6 +190,8 @@ def make_venafi(
             )
         except CertmeshError as exc:
             logger.warning("error state not cleared", extra={"reason": str(exc)})
+            return False
+        return True
 
     def approve(reference: str) -> None:
         answer = json_object(
@@ -202,8 +220,14 @@ def make_venafi(
             state = poll(reference, csr_pem)
         except (NotFoundError, RejectedError):
             return None
-        superseded = state.message == "the previous certificate is current"
-        return None if superseded or state.state == "rejected" else reference
+        if state.state == "rejected":
+            heal(reference)
+            return None
+        return reference
+
+    def check() -> None:
+        _policy(settings)
+        send("GET", "/vedauth/authorize/verify")
 
     def download(certificate_id: str) -> str:
         body = json_object(
@@ -253,6 +277,7 @@ def make_venafi(
         find=find,
         download=download,
         revoke=revoke,
+        check=check,
         submit_seconds=submit_seconds,
         settle_seconds=settle_seconds,
     )

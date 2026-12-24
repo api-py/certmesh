@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import random
 from dataclasses import replace
 from datetime import timedelta
 
@@ -15,7 +16,7 @@ from certmesh.errors import (
     StillPendingError,
     TransientError,
 )
-from certmesh.issuance import open_requests
+from certmesh.issuance import advance, open_requests, prepare
 from certmesh.models import Certificate, IssueRequest, Submission
 from certmesh.pushgateway import push, render
 from certmesh.renewal import inventory, issue, renew
@@ -247,6 +248,10 @@ def test_a_lost_order_is_replaced(app, clock, fake):
         raise NotFoundError("404")
 
     broken = replace(app, provider=lambda _name: fake.provider(poll=gone))
+    assert outcomes(renew(broken)) == {"a.example": "pending"}
+    [request] = open_requests(app.store())
+    assert request.private_key_pem  # one 404 may come from a proxy
+    clock.seconds += app.settings.issuance.doubt_seconds
     assert outcomes(renew(broken)) == {"a.example": "failed"}
     assert open_requests(app.store()) == []
     clock.seconds += 3601
@@ -263,5 +268,138 @@ def test_a_request_finished_elsewhere_is_not_ordered_again(app, clock, fake):
             app.store().delete(request.key)
 
     runtime = replace(app.runtime, sleep=finished_elsewhere)
-    assert outcomes(renew(replace(app, runtime=runtime))) == {"a.example": "deferred"}
+    assert outcomes(renew(replace(app, runtime=runtime))) == {"a.example": "due"}
     assert len(fake.submissions) == 2
+
+
+def test_open_requests_and_due_certificates_take_turns(tmp_path, clock, fake):
+    """Seventy orders that wait for an approval once used up every run."""
+    app = app_for(tmp_path, clock, provider=fake.provider())
+    managed(app, clock, "due.example")
+
+    def slow(reference, csr_pem):
+        if reference == "order-1" or csr_names(load_csr(csr_pem))[0] == "due.example":
+            return fake.poll(reference, csr_pem)
+        clock.seconds += 60
+        return Submission(reference, "pending", message="waiting for approval")
+
+    waiting = replace(app, provider=lambda _name: fake.provider(poll=slow))
+    desk = app.desk()
+    for number in range(70):
+        wanted = IssueRequest(f"wait{number}.example")
+        advance(desk, waiting.provider(""), prepare(desk, waiting.provider(""), wanted))
+    assert outcomes(renew(waiting))["due.example"] == "renewed"
+
+
+def test_the_alarm_comes_before_the_certificate_expires(app, clock, fake):
+    managed(app, clock, "a.example")
+
+    def down(_reference, _csr_pem):
+        raise TransientError("HTTP 503")
+
+    broken = replace(app, provider=lambda _name: fake.provider(poll=down))
+    [early] = renew(broken).items
+    assert (early.outcome, "HTTP 503" in early.message) == ("pending", True)
+    clock.seconds += 16 * DAY
+    [late] = renew(broken).items
+    assert (late.outcome, "days left" in late.message) == ("failed", True)
+
+
+def test_a_repeated_run_does_not_hide_a_failure(app, clock, fake):
+    """A second attempt of the same job once turned a failure into a success."""
+    managed(app, clock, "a.example")
+
+    def refuse():
+        raise RejectedError("no")
+
+    fake.before_submit = refuse
+    assert not renew(app).successful
+    again = renew(app)
+    assert (outcomes(again), again.successful) == ({"a.example": "deferred"}, False)
+    assert "certmesh_renewal_success 0" in render(again)
+
+
+def test_a_threshold_above_the_lifetime_does_not_order_for_ever(tmp_path, clock, fake):
+    fake.lifetime = timedelta(days=30)
+    options = {"CM_RENEWAL_BEFORE_EXPIRY_DAYS": "30"}
+    app = app_for(tmp_path, clock, options, provider=fake.provider())
+    issue(app, "digicert", IssueRequest("a.example"))
+    for _ in range(5):
+        clock.seconds += DAY
+        assert outcomes(renew(app)) == {"a.example": "valid"}
+    assert len(fake.submissions) == 1
+
+
+def test_trouble_after_the_delivery_does_not_order_again(app, clock, fake):
+    managed(app, clock, "a.example")
+    store = app.store()
+
+    def lost(key):
+        store.delete(key)
+        raise TransientError("answer lost")
+
+    trouble = replace(app, store=lambda: replace(store, delete=lost))
+    assert outcomes(renew(trouble)) == {"a.example": "renewed"}
+    clock.seconds += 3601
+    assert outcomes(renew(app)) == {"a.example": "valid"}
+    assert len(fake.submissions) == 2
+
+
+def test_the_report_survives_a_failed_cleanup(app, clock):
+    managed(app, clock, "a.example")
+    store = app.store()
+
+    def keys(prefix):
+        if prefix == "requests":
+            raise TransientError("no")
+        return store.keys(prefix)
+
+    trouble = replace(app, store=lambda: replace(store, keys=keys))
+    assert outcomes(renew(trouble)) == {"a.example": "renewed"}
+
+
+def test_a_damaged_record_stops_only_itself(app, clock):
+    managed(app, clock, "a.example")
+    app.store().write("inventory/broken", {"name": "broken"}, None)
+    record, version = app.store().read("inventory/a.example")
+    app.store().write("inventory/a.example", {**record, "from_the_future": 1}, version)
+    assert outcomes(renew(app)) == {"broken": "failed", "a.example": "renewed"}
+
+
+def test_discovery_knows_certificates_with_a_name_of_their_own(tmp_path, clock, fake):
+    options = {"CM_RENEWAL_SCOPE": "discovered"}
+    listed = []
+    provider = fake.provider(list_certificates=lambda _query: iter(listed))
+    app = app_for(tmp_path, clock, options, provider=provider)
+    issued = issue(app, "digicert", IssueRequest("a.example", name="web"))
+    listed.append(discovered(id=issued.certificate_id, not_after=START + timedelta(days=90)))
+    clock.seconds += 61 * DAY
+    assert outcomes(renew(app)) == {"web": "renewed"}
+
+
+def test_an_open_request_can_be_selected_by_name(app, fake):
+    fake.polls_before_issue = 10_000
+    with pytest.raises(StillPendingError):
+        issue(app, "digicert", IssueRequest("a.example"))
+    fake.polls_before_issue = 0
+    assert outcomes(renew(app, only=["a.example"])) == {"a.example": "renewed"}
+
+
+def test_no_open_request_is_always_the_last(tmp_path, clock, fake):
+    """An issued certificate behind many slow requests is collected within a few runs."""
+    app = app_for(tmp_path, clock, provider=fake.provider())
+
+    def slow(reference, csr_pem):
+        if csr_names(load_csr(csr_pem))[0] == "z.example":
+            return fake.poll(reference, csr_pem)
+        clock.seconds += 60
+        return Submission(reference, "pending", message="waiting for approval")
+
+    chance = replace(app.runtime, random=random.Random(1).random)
+    app = replace(app, runtime=chance, provider=lambda _name: fake.provider(poll=slow))
+    for name in [*(f"a{number}.example" for number in range(70)), "z.example"]:
+        advance(
+            app.desk(), app.provider(""), prepare(app.desk(), app.provider(""), IssueRequest(name))
+        )
+    collected = [outcomes(renew(app)).get("z.example") == "renewed" for _ in range(10)]
+    assert any(collected)

@@ -72,6 +72,7 @@ class ResilienceSection(Section):
 class HttpSection(Section):
     connect_timeout_seconds: Positive
     read_timeout_seconds: Positive
+    max_answer_bytes: Count
 
 
 class SubjectSection(Section):
@@ -86,6 +87,7 @@ class IssuanceSection(Section):
     key_type: KeyType
     poll_interval_seconds: Positive
     max_wait_seconds: Positive
+    doubt_seconds: Positive
     subject: SubjectSection
 
 
@@ -96,7 +98,7 @@ class RenewalSection(Section):
     max_per_run: Count
     retry_after_seconds: Positive
     run_deadline_seconds: Positive
-    pushgateway_url: str
+    pushgateway_url: Annotated[str, Field(pattern=r"^(https?://.+)?$")]
     pushgateway_instance: str
 
 
@@ -217,6 +219,7 @@ class ApiSection(Section):
     metrics_port: Port
     max_body_bytes: Count
     background_requests: Count
+    direct_requests: Count
     shutdown_seconds: Count
     docs_enabled: bool
     readiness_interval_seconds: Positive
@@ -310,6 +313,8 @@ def read_secret(name: str, environ: Mapping[str, str] | None = None) -> str:
         return Path(path).read_text(encoding="utf-8").strip()
     except OSError as exc:
         raise ConfigurationError(f"{name}_FILE cannot be read: {exc.strerror}") from exc
+    except UnicodeDecodeError as exc:
+        raise ConfigurationError(f"{name}_FILE is not UTF-8 text") from exc
 
 
 def _choose_file(config_file: str | Path | None, env: Mapping[str, str]) -> Path | None:
@@ -324,6 +329,8 @@ def _read_file(path: Path) -> dict[str, Any]:
         content = yaml.safe_load(path.read_text(encoding="utf-8"))
     except OSError as exc:
         raise ConfigurationError(f"Cannot read {path}: {exc.strerror}") from exc
+    except UnicodeDecodeError as exc:
+        raise ConfigurationError(f"{path} is not UTF-8 text") from exc
     except yaml.YAMLError as exc:
         raise ConfigurationError(f"{path} is not valid YAML: {exc}") from exc
     if content is None:

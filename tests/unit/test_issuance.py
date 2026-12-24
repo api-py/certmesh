@@ -8,9 +8,11 @@ import pytest
 
 from certmesh.crypto import build_csr, generate_key
 from certmesh.errors import (
+    AuthenticationError,
     ConflictError,
     DeliveryError,
     NotFoundError,
+    NotSentError,
     OutcomeUnknownError,
     RejectedError,
     StillPendingError,
@@ -233,3 +235,50 @@ def test_a_fresh_order_may_take_a_moment_to_appear(tmp_path, clock, fake):
     app = app_for(tmp_path, clock, provider=fake.provider(poll=poll))
     assert issue(app, "digicert", IssueRequest("a.example")).name == "a.example"
     assert len(fake.submissions) == 1
+
+
+@pytest.mark.parametrize(
+    "error", [NotSentError("busy"), RejectedError("no"), AuthenticationError("no")]
+)
+def test_a_refusal_after_an_unclear_attempt_keeps_the_key(tmp_path, clock, fake, error):
+    """The first attempt may have arrived. Only a refusal that lasts ends that doubt."""
+    error.unclear = True
+
+    def refuse() -> None:
+        raise error
+
+    fake.before_submit = refuse
+    app = app_for(tmp_path, clock, provider=fake.provider(repeatable=True))
+    with pytest.raises(type(error)):
+        issue(app, "digicert", IssueRequest("a.example"))
+    [kept] = open_requests(app.store())
+    error.unclear = False
+    clock.seconds += 61
+    with pytest.raises(type(error)):  # a later run is not wiser
+        issue(app, "digicert", IssueRequest("a.example"))
+    [still] = open_requests(app.store())
+    assert still.private_key_pem == kept.private_key_pem
+    clock.seconds += app.settings.issuance.doubt_seconds
+    with pytest.raises(type(error)):
+        issue(app, "digicert", IssueRequest("a.example"))
+    assert bool(open_requests(app.store())) is not isinstance(error, RejectedError)
+
+
+def test_a_claim_from_a_wrong_clock_does_not_block(tmp_path, clock, fake):
+    clock.seconds = 365 * 86_400
+    fake.before_submit = crash
+    app = app_for(tmp_path, clock, provider=fake.provider())
+    with pytest.raises(Crash):
+        issue(app, "digicert", IssueRequest("a.example"))
+    clock.seconds = 0
+    fake.before_submit = lambda: None
+    assert issue(app, "digicert", IssueRequest("a.example")).name == "a.example"
+
+
+def test_a_damaged_record_hides_no_other(tmp_path, clock, fake):
+    fake.polls_before_issue = 10_000
+    app = app_for(tmp_path, clock, provider=fake.provider())
+    with pytest.raises(StillPendingError, match="working"):
+        issue(app, "digicert", IssueRequest("a.example"))
+    app.store().write("pending/digicert.b.example", {"stage": "submitted"}, None)
+    assert [item.name for item in open_requests(app.store())] == ["a.example"]
