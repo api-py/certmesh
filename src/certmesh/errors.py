@@ -10,7 +10,11 @@ class CertmeshError(Exception):
     """Base class of every error raised by certmesh.
 
     ``code`` carries the machine readable reason of the upstream, if it sent one.
+    ``unclear`` is true when an earlier attempt of the same request may have been
+    processed, so this error alone does not prove that nothing happened.
     """
+
+    unclear = False
 
     def __init__(self, message: str, *, code: str = "") -> None:
         super().__init__(message)

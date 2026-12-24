@@ -101,7 +101,8 @@ def test_renewal_waits_for_the_new_certificate(app, tpp, authority):
     provider = app.provider("venafi")
     wanted = IssueRequest("a.example", renewal_of=DN)
     assert provider.submit(new, wanted).reference == DN
-    assert provider.poll(DN, new).state == "pending"
+    with pytest.raises(NotFoundError, match="previous certificate"):
+        provider.poll(DN, new)
     assert provider.poll(DN, new).state == "issued"
 
 
@@ -256,8 +257,10 @@ def test_a_certificate_in_an_error_state_is_no_outage(app, tpp, csr_pem):
         answer = provider.poll(DN, csr_pem)
         assert (answer.state, answer.message) == ("rejected", ERROR_STATE)
     assert app.upstreams()["venafi"].breaker.state() == "closed"
-    assert bodies(tpp, "/vedsdk/certificates/reset")[0] == {"CertificateDN": DN, "Restart": False}
+    # Looking changes nothing. A stopped process could otherwise lose the rejection.
+    assert not bodies(tpp, "/vedsdk/certificates/reset")
     assert provider.find(csr_pem, IssueRequest("a.example")) is None
+    assert bodies(tpp, "/vedsdk/certificates/reset") == [{"CertificateDN": DN, "Restart": False}]
 
 
 def test_the_error_state_counts_even_when_it_cannot_be_cleared(app, tpp, csr_pem):
@@ -302,3 +305,25 @@ def test_a_slow_submission_never_outlasts_its_claim(app, tpp, clock):
     provider = app.provider("venafi")
     assert clock.seconds <= provider.submit_seconds < provider.settle_seconds
     assert len(bodies(tpp, "/vedsdk/certificates/request")) == 1
+
+
+def test_an_order_is_repeated_once_the_error_state_is_cleared(app, tpp, csr_pem):
+    url = f"{BASE}/vedsdk/certificates/request"
+    tpp.post(url, status=400, json={"Error": "the object is in error"})
+    tpp.post(url, json={"CertificateDN": DN})
+    tpp.post(f"{BASE}/vedsdk/certificates/retrieve", status=500, json={"Stage": 500})
+    tpp.post(f"{BASE}/vedsdk/certificates/reset", json={"Success": True})
+    assert app.provider("venafi").submit(csr_pem, IssueRequest("a.example")).reference == DN
+    assert len(bodies(tpp, "/vedsdk/certificates/request")) == 2
+
+
+def test_the_login_is_as_patient_as_the_rest(app):
+    app.provider("venafi")
+    limits = {name: item.limits for name, item in app.upstreams().items()}
+    assert limits["venafi-login"] == limits["venafi"]
+
+
+def test_check_logs_in(app, tpp):
+    tpp.get(f"{BASE}/vedauth/authorize/verify", status=401)
+    with pytest.raises(AuthenticationError):
+        app.provider("venafi").check()

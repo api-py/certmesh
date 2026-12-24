@@ -25,7 +25,7 @@ def render(report: Report) -> str:
         "# TYPE certmesh_renewal_last_run_timestamp_seconds gauge",
         f"certmesh_renewal_last_run_timestamp_seconds {report.finished_at.timestamp()}",
         "# TYPE certmesh_renewal_success gauge",
-        f"certmesh_renewal_success {int(report.count('failed') == 0)}",
+        f"certmesh_renewal_success {int(report.successful)}",
     ]
     dated = [item for item in report.items if item.not_after]
     if dated:

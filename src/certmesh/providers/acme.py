@@ -108,7 +108,11 @@ def make_acme(send: Send, settings: AcmeSection, store: Store, challenge: Challe
         if offered is None:
             return f"{name}: the authority does not offer {challenge.kind}"
         if offered["status"] == "pending":
-            challenge.publish(name, offered["token"], _proof(account_key(store), offered["token"]))
+            proof = _proof(account_key(store), offered["token"])
+            try:
+                challenge.publish(name, offered["token"], proof)
+            except NotFoundError as exc:  # about our own setup and not about the order
+                raise ConfigurationError(f"acme: cannot publish the proof, {exc}") from exc
             logger.info("challenge published", extra={"host": name, "challenge": challenge.kind})
             post(offered["url"], {})
         return ""
@@ -136,8 +140,14 @@ def make_acme(send: Send, settings: AcmeSection, store: Store, challenge: Challe
             if "alreadyRevoked" not in str(exc):
                 raise
 
+    def check() -> None:
+        if not settings.terms_accepted:
+            raise ConfigurationError("acme.terms_accepted (CM_ACME_TERMS_ACCEPTED) must be true")
+        send("GET", settings.directory_url)
+
     return Provider(
         name="acme",
+        check=check,
         submit=submit,
         poll=poll,
         download=download,
