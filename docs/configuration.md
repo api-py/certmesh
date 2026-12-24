@@ -214,6 +214,7 @@ you add `_FILE` to the name, which suits mounted secrets.
 | `api.auth.admin_scope` | `CM_API_AUTH_ADMIN_SCOPE` | `certmesh.admin` |  |
 | `api.auth.keys_ttl_seconds` | `CM_API_AUTH_KEYS_TTL_SECONDS` | `300.0` |  |
 | `api.auth.keys_max_stale_seconds` | `CM_API_AUTH_KEYS_MAX_STALE_SECONDS` | `3600.0` | Keep using known keys for this long while the identity provider is down. |
+| `api.auth.keys_refresh_seconds` | `CM_API_AUTH_KEYS_REFRESH_SECONDS` | `10.0` | Fetching the keys may take this long. Known keys keep working meanwhile. |
 
 ## mcp
 

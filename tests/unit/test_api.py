@@ -7,12 +7,14 @@ from dataclasses import replace
 
 import jwt
 import pytest
+import requests
 import responses
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi.testclient import TestClient
 from jwt.algorithms import RSAAlgorithm
 from prometheus_client import CollectorRegistry, generate_latest
 
+from certmesh.api.auth import _key_source
 from certmesh.api.server import create_api
 from certmesh.crypto import build_csr, bundle_from_pem, generate_key
 from certmesh.errors import (
@@ -35,6 +37,7 @@ ENV = {
     "CM_API_DOCS_ENABLED": "true",
 }
 KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+DOCUMENT = {**json.loads(RSAAlgorithm.to_jwk(KEY.public_key())), "kid": "k1", "use": "sig"}
 CERTIFICATE = Certificate("digicert", "arn:aws/x/7", "a.example")
 
 
@@ -61,13 +64,12 @@ def app(tmp_path, clock, fake, parts):
 
 @pytest.fixture
 def identity():
-    document = {**json.loads(RSAAlgorithm.to_jwk(KEY.public_key())), "kid": "k1", "use": "sig"}
     with responses.RequestsMock(assert_all_requests_are_fired=False) as mock:
         mock.get(
             f"{ISSUER}/.well-known/openid-configuration",
             json={"jwks_uri": "https://keys.example/jwks"},
         )
-        mock.get("https://keys.example/jwks", json={"keys": [document, {"kid": "x", "kty": "?"}]})
+        mock.get("https://keys.example/jwks", json={"keys": [DOCUMENT, {"kid": "x", "kty": "?"}]})
         yield mock
 
 
@@ -145,6 +147,41 @@ def test_keys_survive_an_outage_of_the_identity_provider(client, identity, clock
     assert client.get("/v1/providers", headers=token()).status_code == 200
     clock.seconds += 4000
     assert client.get("/v1/providers", headers=token()).status_code == 401
+
+
+def test_a_slow_identity_provider_does_not_block_known_callers(app, clock):
+    """A forged token once made every caller wait while the keys were fetched."""
+    fetching, go_on = threading.Event(), threading.Event()
+    answers = iter([False, True])
+
+    def send(_method, path, **_options):
+        if path.startswith("/.well-known") and next(answers):
+            fetching.set()
+            assert go_on.wait(10)
+        answer = requests.Response()
+        answer._content = json.dumps(
+            {"jwks_uri": "https://keys.example/jwks", "keys": [DOCUMENT]}
+        ).encode()
+        return answer
+
+    key_for = _key_source(app.settings.api.auth, send, clock.runtime())
+    assert key_for("k1").key_id == "k1"
+    clock.seconds += 31
+
+    def forged():
+        with pytest.raises(AuthenticationError):
+            key_for("forged")
+
+    attacker = threading.Thread(target=forged)
+    attacker.start()
+    try:
+        assert fetching.wait(10)
+        assert key_for("k1").key_id == "k1"  # answers although the refresh hangs
+        with pytest.raises(AuthenticationError):
+            key_for("another")
+    finally:
+        go_on.set()
+        attacker.join(10)
 
 
 def test_authentication_cannot_be_forgotten(tmp_path, clock):

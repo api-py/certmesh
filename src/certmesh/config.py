@@ -208,6 +208,7 @@ class ApiAuthSection(Section):
     admin_scope: str
     keys_ttl_seconds: Positive
     keys_max_stale_seconds: Positive
+    keys_refresh_seconds: Positive
 
 
 class ApiSection(Section):
