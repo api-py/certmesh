@@ -1,0 +1,10 @@
+certmesh {{ .Chart.AppVersion }} is installed.
+
+{{- if .Values.renew.enabled }}
+Start a renewal now:
+  kubectl create job --namespace {{ .Release.Namespace }} --from=cronjob/{{ include "certmesh.fullname" . }}-renew renew-now
+{{- end }}
+{{- if .Values.api.enabled }}
+Use the API from your computer:
+  certmesh --remote k8s://{{ .Release.Namespace }}/{{ include "certmesh.fullname" . }}-api:{{ .Values.api.service.port }} list {{ index (.Values.config.providers.enabled | default (list "digicert")) 0 }}
+{{- end }}

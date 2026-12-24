@@ -1,0 +1,24 @@
+# A starting point. "certmesh config defaults" prints every setting.
+providers:
+  enabled: [venafi]
+
+venafi:
+  base_url: https://tpp.example.com
+  policy_dn: \VED\Policy\Web
+  # Wait up to three minutes for one answer, and twenty for one operation.
+  read_timeout_seconds: 180
+  operation_deadline_seconds: 1200
+
+renewal:
+  remaining_fraction: 0.3333
+
+state:
+  backend: vault
+
+output:
+  destinations: [vault]
+
+vault:
+  url: https://vault.example.com
+  auth_method: kubernetes
+  auth_role: certmesh

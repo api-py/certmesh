@@ -1,0 +1,14 @@
+apiVersion: v2
+name: certmesh
+description: TLS certificate lifecycle management as an API and a scheduled renewal
+type: application
+version: 4.0.0
+appVersion: "4.0.0"
+kubeVersion: ">=1.33.0-0"
+home: https://github.com/api-py/certmesh
+sources:
+  - https://github.com/api-py/certmesh
+maintainers:
+  - name: Dejan Gregor
+    url: https://github.com/api-py
+keywords: [tls, certificates, pki, venafi, digicert, vault]
