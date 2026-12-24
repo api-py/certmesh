@@ -6,6 +6,7 @@ A request is refused unless its token is valid. There is no fallback.
 from __future__ import annotations
 
 import logging
+import math
 import threading
 from collections.abc import Callable, Mapping
 from typing import Any
@@ -14,7 +15,7 @@ import jwt
 
 from certmesh.config import ApiAuthSection
 from certmesh.errors import AuthenticationError, CertmeshError, ConfigurationError
-from certmesh.resilience import Runtime
+from certmesh.resilience import Runtime, time_limit
 from certmesh.transport import Send, json_object
 
 logger = logging.getLogger(__name__)
@@ -61,35 +62,47 @@ def _key_source(
     settings: ApiAuthSection, send: Send, runtime: Runtime
 ) -> Callable[[str], jwt.PyJWK]:
     """Signing keys by identifier, kept while the identity provider is unreachable."""
-    lock = threading.Lock()
+    refreshing = threading.Lock()
     keys: Keys = {}
-    fetched_at: float | None = None
-    tried_at: float | None = None
+    fetched_at = tried_at = -math.inf
 
-    def refresh(now: float) -> None:
+    def outdated(identifier: str) -> bool:
+        now = runtime.monotonic()
+        rested = now - tried_at >= UNKNOWN_KEY_PAUSE_SECONDS
+        return rested and (now - fetched_at >= settings.keys_ttl_seconds or identifier not in keys)
+
+    def refresh() -> None:
         nonlocal keys, fetched_at, tried_at
-        tried_at = now
-        discovery = json_object(send("GET", "/.well-known/openid-configuration"))
-        address = str(discovery.get("jwks_uri", ""))
-        if not address.startswith("https://"):
-            raise ConfigurationError("the identity provider names no https address for its keys")
-        keys = _parse(json_object(send("GET", address)))
-        fetched_at = now
+        started = runtime.monotonic()
+        try:
+            with time_limit(started + settings.keys_refresh_seconds):
+                discovery = json_object(send("GET", "/.well-known/openid-configuration"))
+                address = str(discovery.get("jwks_uri", ""))
+                if not address.startswith("https://"):
+                    raise ConfigurationError(
+                        "the identity provider names no https address for its keys"
+                    )
+                keys = _parse(json_object(send("GET", address)))
+                fetched_at = started
+        except CertmeshError as exc:
+            logger.warning("signing keys unavailable", extra={"reason": str(exc)})
+        finally:
+            tried_at = runtime.monotonic()
 
     def key_for(identifier: str) -> jwt.PyJWK:
-        with lock:
-            now = runtime.monotonic()
-            age = float("inf") if fetched_at is None else now - fetched_at
-            rested = tried_at is None or now - tried_at >= UNKNOWN_KEY_PAUSE_SECONDS
-            if rested and (age >= settings.keys_ttl_seconds or identifier not in keys):
-                try:
-                    refresh(now)
-                    age = 0.0
-                except CertmeshError as exc:
-                    logger.warning("signing keys unavailable", extra={"reason": str(exc)})
-            if age > settings.keys_max_stale_seconds or identifier not in keys:
-                raise AuthenticationError("the token is signed with an unknown key")
-            return keys[identifier]
+        # One caller refreshes. The others go on with the known keys and wait only without any.
+        patience = 0.0 if keys else settings.keys_refresh_seconds
+        if outdated(identifier) and refreshing.acquire(timeout=patience):
+            try:
+                if outdated(identifier):
+                    refresh()
+            finally:
+                refreshing.release()
+        found = keys.get(identifier)
+        stale = runtime.monotonic() - fetched_at > settings.keys_max_stale_seconds
+        if found is None or stale:
+            raise AuthenticationError("the token is signed with an unknown key")
+        return found
 
     return key_for
 

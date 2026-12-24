@@ -201,6 +201,8 @@ api:
     keys_ttl_seconds: 300.0
     # Keep using known keys for this long while the identity provider is down.
     keys_max_stale_seconds: 3600.0
+    # Fetching the keys may take this long. Known keys keep working meanwhile.
+    keys_refresh_seconds: 10.0
 
 mcp:
   # Offer tools that create or revoke certificates.

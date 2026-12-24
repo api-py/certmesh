@@ -218,11 +218,10 @@ def create_api(app: App, registry: CollectorRegistry | None = None) -> FastAPI:
         logger.warning(
             "certificate revoked",
             extra={
-                "provider": body.provider,
-                # Safe for any log format, also when another program embeds the API.
-                "certificate_id": body.certificate_id.replace("\r", "").replace("\n", ""),
-                "reason": body.reason,
-                "request_id": request_id.get(),
+                "provider": _one_line(body.provider),
+                "certificate_id": _one_line(body.certificate_id),
+                "reason": _one_line(body.reason),
+                "request_id": _one_line(request_id.get()),
             },
         )
         return Response(status_code=204)
@@ -233,6 +232,11 @@ def create_api(app: App, registry: CollectorRegistry | None = None) -> FastAPI:
     api.add_exception_handler(CertmeshError, _certmesh_problem)
     api.add_exception_handler(RequestValidationError, _validation_problem)
     return api
+
+
+def _one_line(value: str) -> str:
+    """Keep a value of the caller in its line, whatever format the embedding program logs in."""
+    return value.replace("\r", " ").replace("\n", " ")
 
 
 class MissingScopeError(CertmeshError):
