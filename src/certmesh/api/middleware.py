@@ -20,6 +20,8 @@ Asgi = Callable[[Scope, Receive, Send], Awaitable[None]]
 
 logger = logging.getLogger(__name__)
 
+PROBES = frozenset({"/healthz", "/readyz"})
+
 REQUEST_ID = re.compile(rb"[A-Za-z0-9._-]{8,128}")
 SECURITY_HEADERS = [
     (b"cache-control", b"no-store"),
@@ -68,7 +70,9 @@ def observe(app: Asgi, registry: CollectorRegistry) -> Asgi:
             route = getattr(scope.get("route"), "path", "unmatched")
             requests.labels(scope["method"], route, status).inc()
             duration.labels(scope["method"], route).observe(elapsed)
-            logger.info(
+            level = logging.DEBUG if route in PROBES else logging.INFO
+            logger.log(
+                level,
                 "request",
                 extra={
                     "method": scope["method"],
