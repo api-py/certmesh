@@ -34,7 +34,10 @@ NEVER_CONNECTED = (ConnectTimeoutError, NameResolutionError, NewConnectionError)
 
 
 class Send(Protocol):
-    """Send one request and return the successful response."""
+    """Send one request and return the successful response.
+
+    ``label`` replaces the path in logs and errors when the path itself is confidential.
+    """
 
     def __call__(
         self,
@@ -46,6 +49,7 @@ class Send(Protocol):
         data: str | bytes | None = None,
         headers: Mapping[str, str] | None = None,
         idempotent: bool | None = None,
+        label: str = "",
     ) -> requests.Response: ...
 
 
@@ -122,12 +126,13 @@ def make_send(
         data: str | bytes | None = None,
         headers: Mapping[str, str] | None = None,
         idempotent: bool | None = None,
+        label: str = "",
     ) -> requests.Response:
         safe = method in {"GET", "HEAD", "LIST"} if idempotent is None else idempotent
         url = path if "://" in path else f"{root}/{path.lstrip('/')}"
         if urlsplit(url)[:2] != origin:  # credentials must not leave the upstream
             raise RejectedError(f"{upstream.name}: {url} is on another host")
-        description = f"{upstream.name} {method} {urlsplit(url).path}"
+        description = f"{upstream.name} {method} {label or urlsplit(url).path}"
 
         def attempt(authorization: Mapping[str, str]) -> requests.Response:
             try:

@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 
 import pytest
 import responses
 
-from certmesh.errors import AuthenticationError, ConfigurationError, ConflictError
+from certmesh.errors import AuthenticationError, ConfigurationError, ConflictError, TransientError
 from certmesh.resilience import make_upstream
 from certmesh.state import vault_store
 from certmesh.vault import kv_read, kv_write, make_vault_send
@@ -50,6 +51,19 @@ def test_ldap(connect):
     assert json.loads(responses.calls[0].request.body) == {"password": "p"}
     assert responses.calls[1].request.headers["X-Vault-Token"] == "t"
     assert {call.request.headers["X-Vault-Namespace"] for call in responses.calls} == {"team"}
+
+
+@responses.activate
+def test_the_user_name_stays_out_of_logs_and_errors(connect, caplog):
+    responses.post(f"{URL}/v1/auth/ldap/login/svc-account", status=503)
+    send, settings = connect(
+        {"CM_VAULT_USERNAME": "svc-account", "CM_VAULT_PASSWORD": "p"}, CM_VAULT_AUTH_METHOD="ldap"
+    )
+    with caplog.at_level(logging.DEBUG, "certmesh"), pytest.raises(TransientError) as caught:
+        kv_read(send, settings, "x")
+    logged = " ".join(str(vars(record)) for record in caplog.records)
+    assert "login with ldap" in logged
+    assert "svc-account" not in logged + str(caught.value)
 
 
 @responses.activate
