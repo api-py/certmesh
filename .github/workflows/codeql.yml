@@ -13,6 +13,7 @@ permissions:
 jobs:
   analyse:
     name: Analyse ${{ matrix.language }}
+    if: github.repository == 'api-py/certmesh' # a private repository needs a paid licence for it
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
