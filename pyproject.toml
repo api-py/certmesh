@@ -1,5 +1,5 @@
 [build-system]
-requires = ["hatchling>=1.27", "hatch-fancy-pypi-readme>=25.1"]
+requires = ["hatchling>=1.33", "hatch-fancy-pypi-readme>=25.1"]
 build-backend = "hatchling.build"
 
 [project]
@@ -56,22 +56,23 @@ classifiers = [
 ]
 
 dependencies = [
-    "boto3>=1.43",
-    "click>=8.3",
-    "cryptography>=46",
-    "pydantic>=2.12",
-    "PyYAML>=6.0.3",
-    "requests>=2.32.5",
+    "boto3>=1.45",
+    "click>=8.5",
+    "cryptography>=51.0",
+    "pydantic>=2.14",
+    "PyYAML>=6.0.5",
+    "requests>=2.34",
+    "urllib3>=2.8",
 ]
 
 [project.optional-dependencies]
 api = [
-    "fastapi>=0.140",
-    "prometheus-client>=0.24",
-    "pyjwt[crypto]>=2.11",
-    "uvicorn>=0.45",
+    "fastapi>=0.168",
+    "prometheus-client>=0.27",
+    "pyjwt[crypto]>=2.15",
+    "uvicorn>=0.58",
 ]
-mcp = ["mcp>=2.0,<3"]
+mcp = ["mcp>=2.4,<3"]
 all = ["certmesh[api,mcp]"]
 
 [project.scripts]
@@ -86,17 +87,17 @@ Changelog = "https://github.com/api-py/certmesh/blob/main/CHANGELOG.md"
 
 [dependency-groups]
 dev = [
-    "hypothesis>=6.150",
-    "httpx>=0.28",
-    "moto[acm,route53,secretsmanager]>=5.1",
-    "mypy>=1.19",
-    "pytest>=9.0",
-    "pytest-cov>=7.0",
-    "responses>=0.25.8",
-    "ruff>=0.14",
-    "types-PyYAML>=6.0.12",
-    "types-requests>=2.32.4",
-    "pytest-xdist>=3.9.0",
+    "hypothesis>=6.177",
+    "httpx>=0.29",
+    "moto[acm,route53,secretsmanager]>=5.2",
+    "mypy>=2.5",
+    "pytest>=9.2",
+    "pytest-cov>=7.1",
+    "responses>=0.26",
+    "ruff>=0.17",
+    "types-PyYAML>=6.0.12.20261223",
+    "types-requests>=2.33.0.20261030",
+    "pytest-xdist>=3.9",
 ]
 
 # ---------------------------------------------------------------------------
