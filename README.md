@@ -90,9 +90,10 @@ hold a connection open while an authority thinks.
 
 ## Renewal
 
-`certmesh renew` looks at open requests first. Then it renews every managed certificate of which less
-than a third of its lifetime remains. It starts everything before it waits, so a slow order holds up
-no other. Run it as often as you like: it does nothing when nothing is due.
+`certmesh renew` continues open requests and renews every managed certificate of which less than a
+third of its lifetime remains. It takes them in turn and starts everything before it waits, so a slow
+order holds up no other. When half of the time for a renewal is over and there is still no new
+certificate, the run fails, so you hear of it weeks before the certificate expires. Run it as often as you like: it does nothing when nothing is due.
 
 ```console
 certmesh renew --dry-run     # exit code 8 when there is work
@@ -108,8 +109,8 @@ certmesh pending             # what is still open
 | 3 | Wrong configuration | Fix the setting named in the message |
 | 4 | Not authorized | Fix the credentials |
 | 5 | Not found | Check the identifier |
-| 6 | Try again later | Repeat |
-| 7 | Some certificates failed | Read the report |
+| 6 | Try again later, or the outcome is still unknown | Repeat |
+| 7 | Some certificates failed or wait for their next attempt | Read the report |
 | 8 | A dry run found work | Run without `--dry-run` |
 | 70 | Internal error | Report a bug |
 
