@@ -12,7 +12,7 @@ import responses
 from certmesh.errors import AuthenticationError, ConfigurationError, ConflictError, TransientError
 from certmesh.resilience import make_upstream
 from certmesh.state import vault_store
-from certmesh.vault import kv_read, kv_write, make_vault_send
+from certmesh.vault import kv_read, kv_write, make_vault_send, server_facts
 from tests.helpers import settings_for
 
 URL = "https://vault.example"
@@ -37,6 +37,32 @@ def connect(tmp_path, clock):
 def allow_login(path: str, **auth: object) -> None:
     responses.post(f"{URL}/v1/auth/{path}", json={"auth": {"client_token": "t", **auth}})
     responses.get(f"{URL}/v1/secret/data/x", json={"data": {"data": {"a": 1}}})
+
+
+@responses.activate
+def test_the_audit_trail_knows_role_and_server(tmp_path, clock, connect):
+    allow_login("approle/login", metadata={"role_name": "renewer"})
+    roles = []
+    settings = settings_for(tmp_path, {"CM_VAULT_URL": URL})
+    upstream = make_upstream("vault", settings.resilience, clock.runtime())
+    secrets = {"CM_VAULT_ROLE_ID": "r", "CM_VAULT_SECRET_ID": "s"}
+    send = make_vault_send(
+        settings.vault,
+        settings.http,
+        lambda name: secrets.get(name, ""),
+        lambda _name: upstream,
+        "",
+        signed_in=roles.append,
+    )
+    kv_read(send, settings.vault, "x")
+    assert roles == ["approle:approle:renewer"]
+    health = f"{URL}/v1/sys/health"
+    responses.get(health, json={"version": "1.21.0", "cluster_name": "c"})
+    facts = server_facts(settings.vault, settings.http, upstream)
+    assert facts == {"vault_version": "1.21.0", "vault_cluster": "c"}
+    responses.replace(responses.GET, health, status=403)
+    refused = server_facts(settings.vault, settings.http, upstream)
+    assert refused == {"vault_version": "unknown"}
 
 
 @responses.activate

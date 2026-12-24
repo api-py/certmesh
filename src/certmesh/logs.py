@@ -56,6 +56,7 @@ def configure_logging(settings: LoggingSection, stream: TextIO | None = None) ->
     root.handlers[:] = [handler]
     root.setLevel(logging.WARNING)
     logging.getLogger("certmesh").setLevel(settings.level)
+    logging.getLogger("certmesh.audit").setLevel(logging.INFO)  # complete at every level
 
 
 def _fields(record: logging.LogRecord) -> dict[str, Any]:

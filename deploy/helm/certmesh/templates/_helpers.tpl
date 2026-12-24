@@ -6,9 +6,59 @@
 {{- end -}}
 {{- end -}}
 
-{{/* Kubernetes allows 52 characters, because it appends a time stamp to each job. */}}
-{{- define "certmesh.renewName" -}}
-{{- include "certmesh.fullname" . | trunc 46 | trimSuffix "-" }}-renew
+{{/*
+One renewal job. Call with root, job, name and providers. An empty name is the shared one.
+Kubernetes allows 52 characters for the name, because it appends a time stamp to each job.
+*/}}
+{{- define "certmesh.renewJob" -}}
+{{- $root := .root -}}
+{{- $shared := dig "renewal" "run_deadline_seconds" 3300 $root.Values.config | int -}}
+{{- $deadline := .job.runDeadlineSeconds | default $shared | int -}}
+{{- if le (int .job.activeDeadlineSeconds) $deadline -}}
+{{- fail (printf "activeDeadlineSeconds of the renewal %s must be above its run deadline, config.renewal.run_deadline_seconds or runDeadlineSeconds (%d)" .name $deadline) -}}
+{{- end -}}
+{{- $suffix := empty .name | ternary "" (printf "-%s" .name) -}}
+{{- $args := list "renew" -}}
+{{- range .providers -}}
+{{- $args = concat $args (list "--provider" .) -}}
+{{- end -}}
+{{- $env := .job.env | default list -}}
+{{- with .job.runDeadlineSeconds -}}
+{{- $env = append $env (dict "name" "CM_RENEWAL_RUN_DEADLINE_SECONDS" "value" (toString .)) -}}
+{{- end -}}
+{{- with .job.beforeExpiryDays -}}
+{{- $env = append $env (dict "name" "CM_RENEWAL_BEFORE_EXPIRY_DAYS" "value" (toString .)) -}}
+{{- end -}}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ include "certmesh.fullname" $root | trunc (sub 46 (len $suffix) | int) | trimSuffix "-" }}-renew{{ $suffix }}
+  labels:
+    {{- include "certmesh.labels" $root | nindent 4 }}
+    app.kubernetes.io/component: renew
+spec:
+  schedule: {{ .job.schedule | quote }}
+  timeZone: {{ .job.timeZone | quote }}
+  suspend: {{ .job.suspend }}
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: {{ .job.successfulJobsHistoryLimit }}
+  failedJobsHistoryLimit: {{ .job.failedJobsHistoryLimit }}
+  jobTemplate:
+    spec:
+      backoffLimit: {{ .job.backoffLimit }}
+      # A final failure stays visible. Only a stopped pod or "try again later" is repeated.
+      podFailurePolicy:
+        rules:
+          - action: FailJob
+            onExitCodes:
+              containerName: certmesh
+              operator: In
+              values: [1, 2, 3, 4, 5, 7, 70]
+      activeDeadlineSeconds: {{ .job.activeDeadlineSeconds }}
+      template:
+        {{- include "certmesh.pod" (dict "root" $root "component" "renew" "args" $args "env" $env "resources" .job.resources "restartPolicy" "Never" "gracePeriod" 60) | nindent 8 }}
 {{- end -}}
 
 {{- define "certmesh.selector" -}}
@@ -100,7 +150,7 @@ spec:
         - name: CM_API_HOST
           value: 0.0.0.0
         {{- end }}
-        {{- with $root.Values.env }}
+        {{- with concat $root.Values.env (.env | default list) }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
       {{- with $root.Values.existingSecrets }}

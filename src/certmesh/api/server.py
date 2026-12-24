@@ -8,26 +8,29 @@ a connection open.
 import ipaddress
 import logging
 import math
+import re
 import threading
-from collections.abc import Callable, Iterator, Mapping
-from contextlib import AbstractContextManager, contextmanager
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
+from contextlib import AbstractContextManager, asynccontextmanager, contextmanager
 from dataclasses import dataclass
+from datetime import datetime
 from itertools import islice
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, Self
 
 import requests
 from anyio import CapacityLimiter, to_thread
-from fastapi import BackgroundTasks, Depends, FastAPI, Query, Request, Response
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, PlainTextResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from prometheus_client import CollectorRegistry, Counter
 from prometheus_client.core import GaugeMetricFamily
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from certmesh import __version__
+from certmesh import __version__, audit, history
 from certmesh.api.auth import Validate, make_validator
 from certmesh.api.middleware import limit_body, observe, request_id
+from certmesh.api.renewals import make_runner, run_identifier
 from certmesh.app import App
 from certmesh.config import ApiSection, ProviderName
 from certmesh.crypto import csr_fingerprint
@@ -44,9 +47,11 @@ from certmesh.errors import (
     TransientError,
     ValidationError,
 )
+from certmesh.files import safe_name
 from certmesh.issuance import REQUESTS, Desk, advance, discard, explain, load, prepare, save
 from certmesh.issuance import Request as Recorded
 from certmesh.models import Certificate, CertificateQuery, IssueRequest, Provider, RevocationReason
+from certmesh.renewal import Selection, due_from, inventory
 from certmesh.resilience import make_upstream, time_limit
 from certmesh.transport import make_send
 
@@ -57,6 +62,8 @@ MAX_LISTED = 5000
 
 
 PRINTABLE = r"^[^\x00-\x1f\x7f]+$"
+RUN_ID = re.compile(r"[0-9a-f]{32}")
+Name = Annotated[str, Field(min_length=1, max_length=253, pattern=PRINTABLE)]
 
 
 class NewRequest(BaseModel):
@@ -101,11 +108,78 @@ class CertificateList(BaseModel):
     truncated: bool
 
 
+class NewRenewal(BaseModel):
+    """Which certificates to renew. Nothing given means everything that is due."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    providers: Annotated[list[ProviderName], Field(max_length=10)] = []
+    names: Annotated[list[Name], Field(max_length=100)] = []
+    force: bool = False
+    dry_run: bool = False
+
+    @model_validator(mode="after")
+    def _forced_by_name(self) -> Self:
+        if self.force and not self.names:
+            raise ValueError("force needs at least one name")
+        return self
+
+
+class RenewalView(BaseModel):
+    """A renewal run. ``items`` leaves out certificates that were simply valid."""
+
+    id: str
+    state: history.State
+    source: str
+    user_name: str
+    started_at: str
+    finished_at: str
+    providers: list[str]
+    names: list[str]
+    force: bool
+    dry_run: bool
+    counts: dict[str, int]
+    items: list[dict[str, str]]
+    items_left_out: int
+    message: str
+
+
+class RenewalList(BaseModel):
+    """Recorded runs, the latest first."""
+
+    items: list[RenewalView]
+
+
+class ManagedView(BaseModel):
+    """A certificate that certmesh keeps renewing, and when it is due."""
+
+    name: str
+    provider: str
+    common_name: str
+    not_after: datetime
+    renew_from: datetime
+    failure: str
+
+
+class ManagedList(BaseModel):
+    """Every certificate that certmesh keeps renewing, the next one first."""
+
+    items: list[ManagedView]
+
+
 def create_api(app: App, registry: CollectorRegistry | None = None) -> FastAPI:
     """Build the API for an application."""
     settings = app.settings.api
     metrics = registry or CollectorRegistry()
+    runner = make_runner(app)
+
+    @asynccontextmanager
+    async def lifespan(_api: FastAPI) -> AsyncIterator[None]:
+        yield
+        await to_thread.run_sync(runner.stop)
+
     api = FastAPI(
+        lifespan=lifespan,
         title="certmesh",
         version=__version__,
         docs_url="/docs" if settings.docs_enabled else None,
@@ -117,13 +191,17 @@ def create_api(app: App, registry: CollectorRegistry | None = None) -> FastAPI:
 
     def allow(scope: str) -> Any:
         def check(
+            request: Request,
             credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
         ) -> None:
             if validate is None:
+                request.state.actor = audit.local_user("api")
                 return
             if credentials is None:
                 raise AuthenticationError("a bearer token is required")
-            if scope not in validate(credentials.credentials):
+            caller = validate(credentials.credentials)
+            request.state.actor = audit.Actor("api", caller.user, caller.user_name)
+            if scope not in caller.scopes:
                 raise MissingScopeError(scope)
 
         return Depends(check)
@@ -192,7 +270,7 @@ def create_api(app: App, registry: CollectorRegistry | None = None) -> FastAPI:
             return describe(certificate_id)
 
     @api.post("/v1/requests", dependencies=may_write, status_code=202)
-    def create(body: NewRequest, tasks: BackgroundTasks) -> RequestView:
+    def create(request: Request, body: NewRequest, tasks: BackgroundTasks) -> RequestView:
         """Record a signing request. The same request twice returns the same record."""
         key = f"{REQUESTS}/{csr_fingerprint(body.csr)}"
         store = app.store()
@@ -208,6 +286,13 @@ def create_api(app: App, registry: CollectorRegistry | None = None) -> FastAPI:
         recorded = prepare(
             app.desk(), provider_of(app, body.provider), wanted, csr_pem=body.csr, key=key
         )
+        with audit.acting(request.state.actor):
+            audit.record(
+                "certificate_requested",
+                provider=recorded.provider,
+                certificate=recorded.name,
+                request=key,
+            )
         tasks.add_task(work, key)
         return _view(recorded)
 
@@ -224,21 +309,77 @@ def create_api(app: App, registry: CollectorRegistry | None = None) -> FastAPI:
         return _view(recorded)
 
     @api.post("/v1/revocations", dependencies=may_revoke, status_code=204)
-    def revoke(body: Revocation) -> Response:
+    def revoke(request: Request, body: Revocation) -> Response:
         """Revoke a certificate."""
         operation = supported(provider_of(app, body.provider).revoke, body.provider, "revoking")
         with direct():
             operation(body.certificate_id, body.reason, body.comment)
-        logger.warning(
-            "certificate revoked",
-            extra={
-                "provider": _one_line(body.provider),
-                "certificate_id": _one_line(body.certificate_id),
-                "reason": _one_line(body.reason),
-                "request_id": _one_line(request_id.get()),
-            },
-        )
+        with audit.acting(request.state.actor):
+            audit.record(
+                "certificate_revoked",
+                provider=body.provider,
+                certificate_id=body.certificate_id,
+                reason=body.reason,
+                request_id=request_id.get(),
+            )
         return Response(status_code=204)
+
+    @api.post("/v1/renewals", dependencies=may_write, status_code=202)
+    def start_renewal(
+        request: Request,
+        body: NewRenewal,
+        idempotency_key: Annotated[
+            str | None, Header(min_length=1, max_length=200, pattern=PRINTABLE)
+        ] = None,
+    ) -> RenewalView:
+        """Start a renewal run and answer at once. Ask for the result with its identifier.
+
+        The same caller with the same ``Idempotency-Key`` gets the same run back.
+        """
+        for name in body.providers:
+            provider_of(app, name)
+        chosen = Selection(
+            frozenset(map(safe_name, body.names)), frozenset(body.providers), body.force
+        )
+        actor: audit.Actor = request.state.actor
+        identifier = run_identifier(actor, idempotency_key)
+        return _run_view(runner.start(actor, chosen, identifier, body.dry_run))
+
+    @api.get("/v1/renewals", dependencies=may_read)
+    def list_renewals(
+        provider: ProviderName | None = None,
+        name: Annotated[str, Query(max_length=253)] = "",
+        limit: Annotated[int, Query(ge=1, le=100)] = 30,
+    ) -> RenewalList:
+        """The history of renewal runs, optionally of one certificate."""
+        wanted = safe_name(name) if name else ""
+        found = history.runs(
+            app.store(), app.runtime.now(), provider=provider or "", certificate=wanted
+        )
+        return RenewalList(items=[_run_view(run) for run in found[:limit]])
+
+    @api.get("/v1/renewals/{identifier}", dependencies=may_read)
+    def show_renewal(identifier: str) -> RenewalView:
+        """One renewal run and what it did."""
+        if not RUN_ID.fullmatch(identifier):
+            raise NotFoundError("no such renewal run")
+        return _run_view(history.find(app.store(), identifier, app.runtime.now()))
+
+    @api.get("/v1/managed", dependencies=may_read)
+    def list_managed() -> ManagedList:
+        """The certificates certmesh keeps renewing."""
+        views = [
+            ManagedView(
+                name=item.name,
+                provider=item.provider,
+                common_name=item.common_name,
+                not_after=item.not_after,
+                renew_from=due_from(app.settings.renewal, item),
+                failure=item.failure,
+            )
+            for item in inventory(app.store())
+        ]
+        return ManagedList(items=sorted(views, key=lambda view: view.renew_from))
 
     metrics.register(_breaker_metrics(app))
     api.add_middleware(limit_body, max_bytes=settings.max_body_bytes)
@@ -248,9 +389,10 @@ def create_api(app: App, registry: CollectorRegistry | None = None) -> FastAPI:
     return api
 
 
-def _one_line(value: str) -> str:
-    """Keep a value of the caller in its line, whatever format the embedding program logs in."""
-    return value.replace("\r", " ").replace("\n", " ")
+def _run_view(run: history.Run) -> RenewalView:
+    return RenewalView.model_validate(
+        {name: getattr(run, name) for name in RenewalView.model_fields}
+    )
 
 
 class MissingScopeError(CertmeshError):
@@ -364,10 +506,20 @@ def _worker(app: App, metrics: CollectorRegistry) -> Callable[[str], None]:
                 done = True
                 return
             provider = app.provider(recorded.provider)
-            after = advance(app.desk(), provider, recorded, refused=_keep_reason).stage
+            result = advance(app.desk(), provider, recorded, refused=_keep_reason)
+            after = result.stage
             done = after in {"issued", "rejected"}
             if done:
                 finished.labels(recorded.provider, after).inc()
+                audit.record(
+                    f"certificate_{after}",
+                    failed=after == "rejected",
+                    provider=recorded.provider,
+                    certificate=recorded.name,
+                    certificate_id=result.certificate_id,
+                    request=key,
+                    reason=result.message,
+                )
         except CertmeshError as exc:
             logger.warning("request not advanced", extra={"request": key, "reason": str(exc)})
         finally:

@@ -151,17 +151,22 @@ def test_acm_export_decrypts_the_key(authority):
     key = generate_key("rsa-2048")
     subject = load_settings(environ={}).issuance.subject
     chain = authority.bundle(build_csr(key, "a.example", (), subject))
-    encrypted = key.private_bytes(
-        serialization.Encoding.PEM,
-        serialization.PrivateFormat.PKCS8,
-        serialization.BestAvailableEncryption(b"pass"),
-    ).decode()
+    used = set()
 
-    def call(_operation, **_parameters):
+    def call(_operation, **parameters):
+        used.add(parameters["Passphrase"])
+        encrypted = key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.BestAvailableEncryption(parameters["Passphrase"]),
+        ).decode()
         return {"Certificate": chain, "PrivateKey": encrypted}
 
-    bundle = make_acm_operations(call, call, load_settings(environ={}).acm).export("arn", "pass")
+    bundle = make_acm_operations(call, call, load_settings(environ={}).acm).export("arn")
     assert bundle.private_key_pem.startswith("-----BEGIN PRIVATE KEY-----")
+    [passphrase] = used
+    assert 4 <= len(passphrase) <= 128
+    assert not set(b"#$%") & set(passphrase)  # AWS refuses these
 
 
 def test_acm_waits_for_validation_records():

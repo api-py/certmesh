@@ -68,6 +68,8 @@ renewal:
   # Prometheus Pushgateway address. Empty disables the push.
   pushgateway_url: ""
   pushgateway_instance: default
+  # Runs kept in the history. Each is one record in the state store.
+  history_runs: 30
 
 state:
   # Where pending requests, inventory and the lease live: filesystem, vault or
@@ -88,7 +90,26 @@ output:
   filesystem_path: ./certificates
   # Superseded versions kept on disk next to the current one.
   filesystem_keep_versions: 2
-  vault_path: certmesh/certificates
+  # The placeholders are {provider}, {name}, {year}, {month} and {date}. The date
+  # is the start of the validity, so a new path appears with each renewal.
+  vault_path: certmesh/certificates/{name}
+  # Paths for certain providers. Empty uses the one above.
+  vault_paths:
+    digicert: ""
+    venafi: ""
+    vault_pki: ""
+    acm: ""
+    acm_pca: ""
+    acme: ""
+  # Names of the fields in Vault. Empty leaves a field out.
+  vault_fields:
+    certificate: certificate
+    chain: chain
+    fullchain: fullchain
+    private_key: private_key
+    common_name: common_name
+    serial: serial
+    not_after: not_after
   secrets_manager_prefix: certmesh/certificates
 
 vault:
@@ -155,6 +176,11 @@ acm:
   validation_method: DNS
   # Hosted zone for validation records. Empty leaves DNS to you.
   hosted_zone_id: ""
+  # Common names or ARNs that "certmesh renew" exports to the destinations, now
+  # and whenever AWS has renewed them. "*" selects every exportable certificate.
+  export: []
+  # Report an export as failed when AWS has not renewed it this close to its end.
+  export_alarm_days: 30
 
 acm_pca:
   ca_arn: ""
@@ -192,6 +218,9 @@ api:
   # Callers that may wait for an authority at the same time, for example for a
   # list. The rest is told to come back later.
   direct_requests: 10
+  # Time a renewal run may take when the API starts it. What is left over is done
+  # by the next run.
+  renewal_deadline_seconds: 600
   # Time for open requests to finish after a stop signal.
   shutdown_seconds: 25
   # Expose the interactive OpenAPI pages.
@@ -204,6 +233,8 @@ api:
     audience: ""
     # Claim that carries the scopes: scope, scp or roles.
     scope_claim: scope
+    # Claims that name the caller in the audit trail. The first one present wins.
+    user_name_claims: [preferred_username, email, name, client_id, azp]
     read_scope: certmesh.read
     write_scope: certmesh.write
     admin_scope: certmesh.admin

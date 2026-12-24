@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
@@ -17,12 +18,13 @@ from botocore.exceptions import BotoCoreError
 from certmesh.config import HttpSection, VaultSection
 from certmesh.errors import (
     AuthenticationError,
+    CertmeshError,
     ConfigurationError,
     ConflictError,
     NotFoundError,
     RejectedError,
 )
-from certmesh.resilience import Upstream
+from certmesh.resilience import Upstream, time_limit
 from certmesh.transport import (
     Send,
     cached_credentials,
@@ -33,6 +35,11 @@ from certmesh.transport import (
 
 STS_REQUEST = "Action=GetCallerIdentity&Version=2011-06-15"
 UNLIMITED_SECONDS = 86_400.0
+# A standby answers with an error status unless it is told that this is fine.
+HEALTH = "/v1/sys/health?standbyok=true&perfstandbyok=true"
+HEALTH_SECONDS = 5.0
+
+logger = logging.getLogger(__name__)
 
 
 def make_vault_send(
@@ -41,8 +48,12 @@ def make_vault_send(
     secret: Callable[[str], str],
     upstream: Callable[[str], Upstream],
     region: str,
+    signed_in: Callable[[str], None] = lambda _role: None,
 ) -> Send:
-    """Create a Vault client that logs in on first use and again when needed."""
+    """Create a Vault client that logs in on first use and again when needed.
+
+    ``signed_in`` hears under which role, for the audit trail.
+    """
     if not settings.url:
         raise ConfigurationError("vault.url (CM_VAULT_URL) is not set")
     session = requests.Session()
@@ -52,6 +63,7 @@ def make_vault_send(
 
     def login() -> tuple[Mapping[str, str], float]:
         if settings.auth_method == "token":
+            signed_in("token")
             return _headers(_required(secret, "CM_VAULT_TOKEN")), UNLIMITED_SECONDS
         path, hidden, body = _login_request(settings, secret, region)
         try:
@@ -68,6 +80,7 @@ def make_vault_send(
         auth = json_object(response).get("auth") or {}
         if not auth.get("client_token"):
             raise AuthenticationError("vault: the login response contains no token")
+        signed_in(_role(settings, auth.get("metadata") or {}))
         return _headers(auth["client_token"]), float(
             auth.get("lease_duration") or UNLIMITED_SECONDS
         )
@@ -85,6 +98,37 @@ def make_vault_send(
         credentials=cached_credentials(login, main.runtime.monotonic),
         refresh_on=403,
     )
+
+
+def _role(settings: VaultSection, metadata: Mapping[str, Any]) -> str:
+    """The identity Vault confirmed: method, mount and role or user."""
+    names = ("role_name", "role", "username")
+    role = next((str(metadata[name]) for name in names if metadata.get(name)), settings.auth_role)
+    mount = settings.auth_mount or settings.auth_method
+    return ":".join(part for part in (settings.auth_method, mount, role) if part)
+
+
+def server_facts(
+    settings: VaultSection, timeouts: HttpSection, upstream: Upstream
+) -> dict[str, str]:
+    """Version and name of the Vault server. Never fails, because this is only for the record."""
+    try:
+        send = make_send(
+            requests.Session(),
+            upstream,
+            settings.url,
+            timeouts,
+            verify=verify_option(settings.tls_verify, settings.ca_bundle),
+        )
+        with time_limit(upstream.runtime.monotonic() + HEALTH_SECONDS):
+            health = json_object(send("GET", HEALTH))
+    except CertmeshError as exc:
+        logger.info("vault version unknown", extra={"reason": str(exc)})
+        return {"vault_version": "unknown"}
+    return {
+        "vault_version": str(health.get("version") or "unknown"),
+        "vault_cluster": str(health.get("cluster_name") or ""),
+    }
 
 
 def kv_read(send: Send, settings: VaultSection, path: str) -> tuple[dict[str, Any], str] | None:

@@ -193,3 +193,18 @@ def test_our_own_delay_is_not_held_against_the_upstream(upstream, clock):
         with time_limit(clock.seconds), pytest.raises(NotSentError):
             execute(upstream, lambda: 1, idempotent=True, description="x")
     assert upstream.breaker.state() == "closed"
+
+
+def test_a_long_pause_is_taken_in_short_steps(monkeypatch):
+    """Python may miss a signal right before a sleep, so none may be long."""
+    now, steps = [0.0], []
+
+    def sleep(seconds):
+        steps.append(seconds)
+        now[0] += seconds
+
+    monkeypatch.setattr("certmesh.resilience.time.monotonic", lambda: now[0])
+    monkeypatch.setattr("certmesh.resilience.time.sleep", sleep)
+    system_runtime().sleep(30.5)
+    assert sum(steps) == 30.5
+    assert max(steps) <= 1

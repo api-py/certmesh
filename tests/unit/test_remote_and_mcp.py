@@ -195,6 +195,7 @@ def test_mcp_only_reads_by_default(local):
         ("managed_certificates", {}),
         ("renewal_plan", {}),
         ("open_certificate_requests", {}),
+        ("renewal_history", {"name": "a.example"}),
     )
     assert all(tool.annotations.read_only_hint for tool in tools)
     assert not any(result.is_error for result in results)
@@ -208,7 +209,7 @@ def test_mcp_changes_need_permission(local, fake):
     tools, results = talk(
         app,
         ("issue_certificate", {"provider": "digicert", "common_name": "b.example"}),
-        ("renew_due_certificates", {}),
+        ("renew_due_certificates", {"providers": ["digicert"]}),
         ("revoke_certificate", {"provider": "digicert", "certificate_id": "7"}),
     )
     assert {tool.name for tool in tools if tool.annotations.destructive_hint} == {

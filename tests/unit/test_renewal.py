@@ -187,6 +187,59 @@ def test_metrics(app, clock):
     assert responses.calls[0].request.body.endswith("\n")
 
 
+def two_providers(tmp_path, clock, fake):
+    app = app_for(tmp_path, clock, {"CM_PROVIDERS_ENABLED": "digicert,venafi"})
+    return replace(app, provider=lambda name: fake.provider(name=name))
+
+
+def test_a_run_for_one_provider_leaves_the_others_alone(tmp_path, clock, fake):
+    app = two_providers(tmp_path, clock, fake)
+    issue(app, "digicert", IssueRequest("a.example"))
+    issue(app, "venafi", IssueRequest("b.example"))
+    clock.seconds += 61 * DAY
+    assert outcomes(renew(app, providers=["venafi"], dry_run=True)) == {"b.example": "due"}
+    report = renew(app, providers=["venafi"])
+    assert outcomes(report) == {"b.example": "renewed"}
+    assert report.providers == ("venafi",)
+    assert outcomes(renew(app)) == {"a.example": "renewed", "b.example": "valid"}
+    with pytest.raises(ConfigurationError, match="a.example"):
+        renew(app, only=["a.example"], providers=["venafi"])
+
+
+def test_open_requests_of_other_providers_stay_untouched(tmp_path, clock, fake):
+    app = two_providers(tmp_path, clock, fake)
+    prepare(app.desk(), app.provider("digicert"), IssueRequest("a.example"))
+    assert renew(app, providers=["venafi"]).items == ()
+    assert outcomes(renew(app, providers=["digicert"])) == {"a.example": "renewed"}
+
+
+def test_runs_overlap_only_for_different_providers(tmp_path, clock, fake):
+    app = two_providers(tmp_path, clock, fake)
+    held = "lease/renew-digicert"
+    with lease(app.store(), app.runtime.now, 60, held):
+        assert renew(app, providers=["venafi"]).items == ()
+        with pytest.raises(ConflictError, match=held):
+            renew(app, providers=["digicert"])
+        with pytest.raises(ConflictError, match=held):
+            renew(app)
+    renew(app)  # the refused runs have left nothing behind
+
+
+def test_a_provider_that_is_not_enabled_is_refused(tmp_path, clock):
+    with pytest.raises(ConfigurationError, match="venafi is not enabled"):
+        renew(app_for(tmp_path, clock), providers=["venafi"])
+
+
+@responses.activate
+def test_runs_for_different_providers_keep_their_own_metrics(tmp_path, clock, fake):
+    app = two_providers(tmp_path, clock, fake)
+    renewal = app.settings.renewal.model_copy(update={"pushgateway_url": "http://push.example"})
+    settings = app.settings.model_copy(update={"renewal": renewal})
+    responses.put("http://push.example/metrics/job/certmesh/instance/default/run/venafi")
+    report = renew(app, providers=["venafi"])
+    push(settings, report, make_upstream("push", settings.resilience, clock.runtime()))
+
+
 def managed(app, clock, *names):
     for name in names:
         issue(app, "digicert", IssueRequest(name))

@@ -14,6 +14,7 @@ from hypothesis import given
 from hypothesis import strategies as st
 from moto import mock_aws
 
+from certmesh import audit, delivery
 from certmesh.aws import make_aws_call
 from certmesh.crypto import build_csr, bundle_for_csr, generate_key, key_to_pem
 from certmesh.delivery import (
@@ -21,8 +22,15 @@ from certmesh.delivery import (
     deliver,
     filesystem_destination,
     secrets_manager_destination,
+    vault_destination,
 )
-from certmesh.errors import ConflictError, DeliveryError, InputError, TransientError
+from certmesh.errors import (
+    ConfigurationError,
+    ConflictError,
+    DeliveryError,
+    InputError,
+    TransientError,
+)
 from certmesh.files import safe_name, write_atomic
 from certmesh.resilience import make_upstream
 from certmesh.state import filesystem_store, lease, secrets_manager_store
@@ -167,7 +175,7 @@ def test_files_switch_together(tmp_path: Path, make_bundle, clock: Clock):
     target.check()
     for days in range(4):
         bundle = make_bundle(start=clock.runtime().now() + timedelta(days=days))
-        target.write("api", bundle)
+        target.write("digicert", "api", bundle)
         current = tmp_path / "api" / "current"
         assert (current / "private_key.pem").read_text() == bundle.private_key_pem
         assert (current / "fullchain.pem").read_text().startswith(bundle.certificate_pem)
@@ -178,7 +186,7 @@ def test_files_switch_together(tmp_path: Path, make_bundle, clock: Clock):
 def test_a_failed_write_keeps_the_previous_version(tmp_path, make_bundle, monkeypatch):
     target = filesystem_destination(tmp_path, keep_versions=1)
     first = make_bundle()
-    target.write("api", first)
+    target.write("digicert", "api", first)
     real = os.replace
 
     def fail_on_key(source, destination):
@@ -188,7 +196,7 @@ def test_a_failed_write_keeps_the_previous_version(tmp_path, make_bundle, monkey
 
     monkeypatch.setattr(os, "replace", fail_on_key)
     with pytest.raises(DeliveryError):
-        target.write("api", make_bundle())
+        target.write("digicert", "api", make_bundle())
     current = tmp_path / "api" / "current"
     assert (current / "certificate.pem").read_text() == first.certificate_pem
     assert (current / "private_key.pem").read_text() == first.private_key_pem
@@ -199,20 +207,95 @@ def test_secrets_manager_destination(secrets_call, make_bundle):
     target.check()
     for _ in range(2):
         bundle = make_bundle()
-        assert target.write("api", bundle) == "certs/api"
-        target.write("api", bundle)  # repeating it is harmless
+        assert target.write("digicert", "api", bundle) == "certs/api"
+        target.write("digicert", "api", bundle)  # repeating it is harmless
         stored = json.loads(secrets_call("get_secret_value", SecretId="certs/api")["SecretString"])
         assert stored["private_key"] == bundle.private_key_pem
 
 
-def test_policies(make_bundle):
-    def broken(_name, _bundle):
+@pytest.fixture
+def kv(monkeypatch):
+    """A Vault key value engine in a dictionary."""
+    held: dict[str, dict] = {}
+    monkeypatch.setattr(
+        delivery, "kv_write", lambda _s, _v, path, value: held.update({path: value})
+    )
+    monkeypatch.setattr(delivery, "kv_read", lambda _s, _v, path: (held[path], "1"))
+    monkeypatch.setattr(delivery, "kv_list", lambda _s, _v, path: held.setdefault("listed", path))
+    return held
+
+
+def test_vault_paths_and_fields(tmp_path, make_bundle, kv):
+    settings = settings_for(
+        tmp_path,
+        {
+            "CM_OUTPUT_VAULT_PATH": "certs/{provider}/{year}/{month}/{name}",
+            "CM_OUTPUT_VAULT_PATHS_VAULT_PKI": "internal/{date}/{name}",
+            "CM_OUTPUT_VAULT_FIELDS_FULLCHAIN": "full_chain",
+        },
+    )
+    fields = settings.output.vault_fields.model_copy(update={"chain": ""})
+    output = settings.output.model_copy(update={"vault_fields": fields})
+    target = vault_destination(lambda *_a, **_o: None, settings.vault, output)
+    target.check()
+    assert kv.pop("listed") == "certs"
+    assert target.write("acm", "a", make_bundle()) == "secret/certs/acm/2026/12/a"
+    assert target.write("vault-pki", "a", make_bundle()) == "secret/internal/2026-12-01/a"
+    stored = kv["certs/acm/2026/12/a"]
+    assert "full_chain" in stored
+    assert {"chain", "fullchain", ""}.isdisjoint(stored)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "certs",
+        "certs/{nme}/{name}",
+        "certs//{name}",
+        "/certs/{name}",
+        "certs/../{name}",
+        "a b/{name}",
+        "certs/{name",
+        "{name}/{name.__class__}",
+    ],
+)
+def test_vault_paths_that_cannot_work(tmp_path, path):
+    with pytest.raises(ConfigurationError, match="vault_path"):
+        settings_for(tmp_path, {"CM_OUTPUT_VAULT_PATH": path})
+
+
+def test_two_vault_fields_need_two_names(tmp_path):
+    with pytest.raises(ConfigurationError, match="same name"):
+        settings_for(tmp_path, {"CM_OUTPUT_VAULT_FIELDS_SERIAL": "chain"})
+
+
+def test_deliveries_leave_an_audit_trail_without_secrets(make_bundle, caplog):
+    def broken(_provider, _name, _bundle):
         raise TransientError("down")
 
-    good = Destination("good", lambda: None, lambda _name, _bundle: "here")
+    bundle = make_bundle()
+    caplog.set_level("INFO", "certmesh.audit")
+    places = (
+        Destination("good", lambda: None, lambda *_: "here", lambda: {"vault_role": "x"}),
+        Destination("bad", lambda: None, broken),
+    )
+    with audit.acting(audit.Actor("api", "u-1", "Ann\nBob")):
+        deliver(places, "any", "acm", "a.example", bundle)
+    good, bad = [item for item in caplog.records if item.name == "certmesh.audit"]
+    assert (good.event, good.location, good.vault_role) == ("certificate_delivered", "here", "x")
+    assert (good.source, good.user, good.user_name) == ("api", "u-1", "Ann Bob")
+    assert (bad.event, bad.levelname, bad.reason) == ("delivery_failed", "WARNING", "down")
+    assert "PRIVATE KEY" not in str([vars(item) for item in (good, bad)])
+
+
+def test_policies(make_bundle):
+    def broken(_provider, _name, _bundle):
+        raise TransientError("down")
+
+    good = Destination("good", lambda: None, lambda _provider, _name, _bundle: "here")
     bad = Destination("bad", lambda: None, broken)
-    assert deliver((bad, good), "any", "api", make_bundle()) == {"good": "here"}
+    assert deliver((bad, good), "any", "digicert", "api", make_bundle()) == {"good": "here"}
     with pytest.raises(DeliveryError, match="bad: down"):
-        deliver((good, bad), "all", "api", make_bundle())
+        deliver((good, bad), "all", "digicert", "api", make_bundle())
     with pytest.raises(DeliveryError):
-        deliver((bad,), "any", "api", make_bundle())
+        deliver((bad,), "any", "digicert", "api", make_bundle())

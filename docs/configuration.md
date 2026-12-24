@@ -11,7 +11,6 @@ value stops certmesh before it does anything.
 Secrets are read from the environment only. Each one can also be read from a file when
 you add `_FILE` to the name, which suits mounted secrets.
 
-* `CM_ACM_EXPORT_PASSPHRASE`
 * `CM_DIGICERT_API_KEY`
 * `CM_REMOTE_TOKEN`
 * `CM_VAULT_PASSWORD`
@@ -74,6 +73,7 @@ you add `_FILE` to the name, which suits mounted secrets.
 | `renewal.run_deadline_seconds` | `CM_RENEWAL_RUN_DEADLINE_SECONDS` | `3300` | Total time a run may take. The lease lasts a little longer. |
 | `renewal.pushgateway_url` | `CM_RENEWAL_PUSHGATEWAY_URL` | `""` | Prometheus Pushgateway address. Empty disables the push. |
 | `renewal.pushgateway_instance` | `CM_RENEWAL_PUSHGATEWAY_INSTANCE` | `default` |  |
+| `renewal.history_runs` | `CM_RENEWAL_HISTORY_RUNS` | `30` | Runs kept in the history. Each is one record in the state store. |
 
 ## state
 
@@ -93,7 +93,20 @@ you add `_FILE` to the name, which suits mounted secrets.
 | `output.success_policy` | `CM_OUTPUT_SUCCESS_POLICY` | `all` | all: every destination must succeed. any: one is enough. |
 | `output.filesystem_path` | `CM_OUTPUT_FILESYSTEM_PATH` | `./certificates` |  |
 | `output.filesystem_keep_versions` | `CM_OUTPUT_FILESYSTEM_KEEP_VERSIONS` | `2` | Superseded versions kept on disk next to the current one. |
-| `output.vault_path` | `CM_OUTPUT_VAULT_PATH` | `certmesh/certificates` |  |
+| `output.vault_path` | `CM_OUTPUT_VAULT_PATH` | `certmesh/certificates/{name}` | The placeholders are {provider}, {name}, {year}, {month} and {date}. The date is the start of the validity, so a new path appears with each renewal. |
+| `output.vault_paths.digicert` | `CM_OUTPUT_VAULT_PATHS_DIGICERT` | `""` |  |
+| `output.vault_paths.venafi` | `CM_OUTPUT_VAULT_PATHS_VENAFI` | `""` |  |
+| `output.vault_paths.vault_pki` | `CM_OUTPUT_VAULT_PATHS_VAULT_PKI` | `""` |  |
+| `output.vault_paths.acm` | `CM_OUTPUT_VAULT_PATHS_ACM` | `""` |  |
+| `output.vault_paths.acm_pca` | `CM_OUTPUT_VAULT_PATHS_ACM_PCA` | `""` |  |
+| `output.vault_paths.acme` | `CM_OUTPUT_VAULT_PATHS_ACME` | `""` |  |
+| `output.vault_fields.certificate` | `CM_OUTPUT_VAULT_FIELDS_CERTIFICATE` | `certificate` |  |
+| `output.vault_fields.chain` | `CM_OUTPUT_VAULT_FIELDS_CHAIN` | `chain` |  |
+| `output.vault_fields.fullchain` | `CM_OUTPUT_VAULT_FIELDS_FULLCHAIN` | `fullchain` |  |
+| `output.vault_fields.private_key` | `CM_OUTPUT_VAULT_FIELDS_PRIVATE_KEY` | `private_key` |  |
+| `output.vault_fields.common_name` | `CM_OUTPUT_VAULT_FIELDS_COMMON_NAME` | `common_name` |  |
+| `output.vault_fields.serial` | `CM_OUTPUT_VAULT_FIELDS_SERIAL` | `serial` |  |
+| `output.vault_fields.not_after` | `CM_OUTPUT_VAULT_FIELDS_NOT_AFTER` | `not_after` |  |
 | `output.secrets_manager_prefix` | `CM_OUTPUT_SECRETS_MANAGER_PREFIX` | `certmesh/certificates` |  |
 
 ## vault
@@ -164,6 +177,8 @@ you add `_FILE` to the name, which suits mounted secrets.
 | `acm.key_algorithm` | `CM_ACM_KEY_ALGORITHM` | `RSA_2048` |  |
 | `acm.validation_method` | `CM_ACM_VALIDATION_METHOD` | `DNS` |  |
 | `acm.hosted_zone_id` | `CM_ACM_HOSTED_ZONE_ID` | `""` | Hosted zone for validation records. Empty leaves DNS to you. |
+| `acm.export` | `CM_ACM_EXPORT` | `[]` | Common names or ARNs that "certmesh renew" exports to the destinations, now and whenever AWS has renewed them. "*" selects every exportable certificate. |
+| `acm.export_alarm_days` | `CM_ACM_EXPORT_ALARM_DAYS` | `30` | Report an export as failed when AWS has not renewed it this close to its end. |
 
 ## acm_pca
 
@@ -205,6 +220,7 @@ you add `_FILE` to the name, which suits mounted secrets.
 | `api.max_body_bytes` | `CM_API_MAX_BODY_BYTES` | `65536` |  |
 | `api.background_requests` | `CM_API_BACKGROUND_REQUESTS` | `16` | Requests worked on in the background at the same time. The rest wait for the next question about them, so a slow authority cannot occupy every thread. |
 | `api.direct_requests` | `CM_API_DIRECT_REQUESTS` | `10` | Callers that may wait for an authority at the same time, for example for a list. The rest is told to come back later. |
+| `api.renewal_deadline_seconds` | `CM_API_RENEWAL_DEADLINE_SECONDS` | `600` | Time a renewal run may take when the API starts it. What is left over is done by the next run. |
 | `api.shutdown_seconds` | `CM_API_SHUTDOWN_SECONDS` | `25` | Time for open requests to finish after a stop signal. |
 | `api.docs_enabled` | `CM_API_DOCS_ENABLED` | `false` | Expose the interactive OpenAPI pages. |
 | `api.readiness_interval_seconds` | `CM_API_READINESS_INTERVAL_SECONDS` | `30.0` |  |
@@ -212,6 +228,7 @@ you add `_FILE` to the name, which suits mounted secrets.
 | `api.auth.issuer` | `CM_API_AUTH_ISSUER` | `""` |  |
 | `api.auth.audience` | `CM_API_AUTH_AUDIENCE` | `""` |  |
 | `api.auth.scope_claim` | `CM_API_AUTH_SCOPE_CLAIM` | `scope` | Claim that carries the scopes: scope, scp or roles. |
+| `api.auth.user_name_claims` | `CM_API_AUTH_USER_NAME_CLAIMS` | `[preferred_username, email, name, client_id, azp]` | Claims that name the caller in the audit trail. The first one present wins. |
 | `api.auth.read_scope` | `CM_API_AUTH_READ_SCOPE` | `certmesh.read` |  |
 | `api.auth.write_scope` | `CM_API_AUTH_WRITE_SCOPE` | `certmesh.write` |  |
 | `api.auth.admin_scope` | `CM_API_AUTH_ADMIN_SCOPE` | `certmesh.admin` |  |

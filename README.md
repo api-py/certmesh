@@ -52,13 +52,15 @@ Each promise is held by the named test. The build fails when a test in this tabl
 | A crash at any point is finished by the next run | `test_a_crash_around_the_order_orders_once` |
 | A certificate that does not match the key is never delivered | `test_a_foreign_certificate_is_never_stored` |
 | Certificate and key change together, or not at all | `test_a_failed_write_keeps_the_previous_version` |
-| Two renewal runs never overlap | `test_runs_never_overlap` |
+| Two renewal runs for one authority never overlap | `test_runs_overlap_only_for_different_providers` |
 | One failing certificate does not stop the others | `test_one_failure_does_not_stop_the_others` |
 | Orders that wait for an approval do not delay the others | `test_slow_orders_do_not_starve_the_others` |
 | An order that vanished at the authority is replaced | `test_a_lost_order_is_replaced` |
 | One broken Venafi object is not taken for an outage | `test_a_certificate_in_an_error_state_is_no_outage` |
 | A typing mistake never switches TLS verification off | `test_tls_verification_never_fails_open` |
 | No API route answers without a valid token | `test_every_route_refuses_strangers` |
+| A certificate that AWS renewed by itself reaches the destinations | `test_acm_certificates_follow_a_renewal_by_aws` |
+| An audit event never contains a key | `test_deliveries_leave_an_audit_trail_without_secrets` |
 | A stopped container releases its lease and exits | `test_termination_unwinds_and_releases_the_lease` |
 
 ![How a certificate is issued](docs/diagrams/issuance.svg)
@@ -99,7 +101,57 @@ certificate, the run fails, so you hear of it weeks before the certificate expir
 certmesh renew --dry-run     # exit code 8 when there is work
 certmesh managed             # what is kept renewed
 certmesh pending             # what is still open
+certmesh history             # past runs, whoever started them
+certmesh history --name api.example.com
 ```
+
+`--provider` limits a run to certain authorities. Each authority has its own lease, so a slow one can
+have its own schedule while the others carry on. The Helm chart does that under `renew.providers`:
+
+```yaml
+renew:
+  providers:
+    venafi: {schedule: "5 1 * * *", activeDeadlineSeconds: 7200, runDeadlineSeconds: 6900}
+```
+
+### Certificates that AWS renews
+
+ACM renews its own certificates and tells nobody. Name them, and every run compares what ACM holds with
+what was delivered last, exports what differs and reports a certificate that AWS has not renewed in time.
+The key is decrypted in memory only.
+
+```yaml
+acm:
+  export: [api.example.com, "*.shop.example.com"]   # or ["*"] for everything exportable
+```
+
+### Where certificates go
+
+Files, Vault and AWS Secrets Manager, alone or together. Paths in Vault are templates and may differ by
+authority, and the fields can have the names your applications expect:
+
+```yaml
+output:
+  destinations: [vault]
+  vault_path: certificates/{provider}/{year}/{month}/{name}
+  vault_paths: {acm: "aws/{name}"}
+  vault_fields: {fullchain: full_chain}
+```
+
+A path with a date changes with every renewal. Leave the date out when applications read it directly.
+
+### Audit trail
+
+Every request, delivery, export, renewal and revocation writes one structured line to the logger
+`certmesh.audit`, whatever the log level is. It names the user, the way in (command line, API or MCP),
+the run, the certificate and the place. For Vault it adds the role and the version of the server.
+
+```json
+{"event": "certificate_delivered", "source": "api", "user_name": "ann@example.com", "certificate": "api.example.com", "destination": "vault", "location": "secret/certificates/venafi/2026/12/api.example.com", "vault_role": "approle:approle:certmesh"}
+```
+
+Set `logging.format` to `json` and let your log platform keep it. `user_name` can be personal data, and
+`api.auth.user_name_claims` decides which claim it comes from.
 
 | Exit code | Meaning | Reaction |
 | --- | --- | --- |
@@ -120,7 +172,7 @@ The image runs as an unprivileged user, needs no capability and works on a read 
 Inside a container, keep state in Vault, in AWS Secrets Manager or on a volume.
 
 ```console
-docker run --rm --read-only --cap-drop=ALL --env-file certmesh.env ghcr.io/api-py/certmesh:4.0.0 renew
+docker run --rm --read-only --cap-drop=ALL --env-file certmesh.env ghcr.io/scgis-wales/certmesh:4.0.0 renew
 ```
 
 * **Amazon ECS**: [task definitions, a schedule and a minimal role](deploy/ecs/README.md).
@@ -157,8 +209,15 @@ certmesh serve
 | `GET /v1/providers/{provider}/certificates` and `/{certificate_id}` | `certmesh.read` |
 | `POST /v1/requests` with a signing request | `certmesh.write` |
 | `GET /v1/requests/{identifier}` | `certmesh.read` |
+| `POST /v1/renewals` starts a renewal run | `certmesh.write` |
+| `GET /v1/renewals`, `GET /v1/renewals/{identifier}` | `certmesh.read` |
+| `GET /v1/managed` with the date of the next renewal | `certmesh.read` |
 | `POST /v1/revocations` | `certmesh.admin` |
 | `GET /healthz`, `GET /readyz` | none |
+
+A renewal run is answered with `202` and an identifier to ask for. Send an `Idempotency-Key`, and a
+repeated call returns the same run instead of starting another. The history lives in the state store, so
+every server knows every run, those of the CronJobs included.
 
 The server accepts signing requests only, so private keys never travel. It refuses to start without
 authentication unless it listens on a loopback address. Metrics are served on their own port. Rate

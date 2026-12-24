@@ -1,5 +1,5 @@
 image:
-  repository: ghcr.io/api-py/certmesh
+  repository: ghcr.io/scgis-wales/certmesh
   # Defaults to the application version of the chart.
   tag: ""
   # A digest wins over the tag.
@@ -63,6 +63,11 @@ renew:
   resources:
     requests: {cpu: 50m, memory: 128Mi}
     limits: {memory: 256Mi}
+  # Providers with a CronJob of their own. All others share one. Each entry may
+  # override schedule, timeZone, suspend, activeDeadlineSeconds, backoffLimit and
+  # resources, and set runDeadlineSeconds, beforeExpiryDays and env. For example:
+  #   venafi: {schedule: "5 1 * * *", activeDeadlineSeconds: 7200, runDeadlineSeconds: 6900}
+  providers: {}
 
 networkPolicy:
   enabled: true

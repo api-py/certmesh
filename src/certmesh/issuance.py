@@ -51,7 +51,7 @@ CLOCK_TOLERANCE = timedelta(days=1)
 REFUSALS = (AuthenticationError, ConfigurationError, NotFoundError, RejectedError)
 
 Stage = Literal["pending", "submitted", "issued", "rejected"]
-Deliver = Callable[[str, Bundle], dict[str, str]]
+Deliver = Callable[[str, str, Bundle], dict[str, str]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -234,7 +234,7 @@ def complete(
         discard(desk.store, request)
         raise RejectedError(f"{provider.name} rejected {request.common_name}: {request.message}")
     bundle = bundle_of(request)
-    locations = deliver(request.name, bundle)
+    locations = deliver(provider.name, request.name, bundle)
     logger.info(
         "certificate delivered",
         extra={

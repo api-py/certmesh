@@ -2,7 +2,8 @@ certmesh {{ .Chart.AppVersion }} is installed.
 
 {{- if .Values.renew.enabled }}
 Start a renewal now:
-  kubectl create job --namespace {{ .Release.Namespace }} --from=cronjob/{{ include "certmesh.renewName" . }} renew-now
+  kubectl get cronjob --namespace {{ .Release.Namespace }} --selector app.kubernetes.io/instance={{ .Release.Name }}
+  kubectl create job --namespace {{ .Release.Namespace }} --from=cronjob/NAME renew-now
 {{- end }}
 {{- if .Values.api.enabled }}
 Use the API from your computer:
