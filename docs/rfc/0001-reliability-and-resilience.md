@@ -124,7 +124,7 @@ Files are written to a temporary name, flushed and renamed. A certificate is a d
 
 ### 4.5 Renewal
 
-A run takes a lease that expires by itself, finishes open requests, then renews what is due. The
+A run takes one lease per authority, which expires by itself, finishes open requests, then renews what is due. The
 threshold is a fraction of the lifetime, so it fits 200 days as well as 47. A limit for each run keeps a
 mass expiry from becoming a mass order.
 

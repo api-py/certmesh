@@ -23,7 +23,8 @@ All providers share the same commands.
 | `certmesh venafi request`, `certmesh vault-pki issue` | `certmesh issue venafi --cn NAME`, `certmesh issue vault-pki --cn NAME` |
 | `certmesh venafi renew`, `certmesh venafi renew-bulk` | `certmesh renew` |
 | `certmesh renewal check` | `certmesh renew --dry-run` |
-| `certmesh renewal run` | `certmesh renew` |
+| `certmesh renewal run --provider NAME` | `certmesh renew --provider NAME` |
+| `certmesh acm export` with a passphrase | `certmesh acm export`, no passphrase needed |
 | `certmesh dashboard` | Removed |
 
 Exit codes changed too. The README lists them.
@@ -36,6 +37,9 @@ Print the new defaults with `certmesh config defaults`, copy what differs from y
 | Change | Reason |
 | --- | --- |
 | `providers.enabled` must name each provider in use | Nothing contacts a service you do not use |
+| `output.vault_path` is a template with `{provider}`, `{name}`, `{year}`, `{month}` and `{date}` | The date is the start of the validity, no longer the moment of writing |
+| `output.vault_paths` and `output.vault_fields` replace the export settings of each provider | Every provider delivers the same way |
+| `acm.export` lists the certificates to export | Nothing leaves ACM unless you name it |
 | Vault is optional | It is needed only for Vault PKI, for state or for credentials |
 | All `CM_DASHBOARD_*` and `CM_LOG_S3_*` variables are gone | The web UI was removed |
 | Environment names follow the path of the setting | `vault.tls_verify` is `CM_VAULT_TLS_VERIFY` |
@@ -54,3 +58,20 @@ certmesh renews what it issued. To take over certificates that exist already, ch
 * `POST /v1/requests` takes a signing request and answers with `202`. Ask for the result at
   `GET /v1/requests/{identifier}`.
 * The server no longer creates private keys.
+* `POST /v1/renewals` replaces `/api/v1/renewal/trigger`. It answers with `202` and an identifier.
+* `GET /v1/renewals` replaces the status, history and timeline routes, and `GET /v1/managed` the
+  schedules.
+
+## Helm chart
+
+| Version 3 | Version 4 |
+| --- | --- |
+| `certRenewal.schedule` | `renew.schedule` |
+| `certRenewal.providers.NAME` | `renew.providers.NAME` |
+| `certRenewal.beforeExpiry` | `config.renewal.before_expiry_days`, or `beforeExpiryDays` for one provider |
+| `certRenewal.*.exportToVault` | `config.output` |
+| Redis | Not needed. Leases and history live in the state store |
+
+These parts of version 3 have no successor yet: the Kubernetes watcher for renewal jobs, the log
+pipeline from Redis to S3, custom log filters, custom fields of Venafi, and the autoscaler, ingress and
+service monitor of the chart.

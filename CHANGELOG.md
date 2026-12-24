@@ -14,6 +14,11 @@ A rewrite for unattended work. [docs/migration.md](docs/migration.md) explains h
   for each upstream, with patient limits for Venafi.
 * State and certificates in files, Vault or AWS Secrets Manager.
 * A renewal run with a lease, a limit, isolation of failures, exit codes and metrics.
+* Renewal runs for chosen providers with a lease each, and a CronJob per provider in the chart.
+* Export of ACM certificates during the renewal run, also after AWS renewed them by itself.
+* Path templates per provider and field names of your choice for certificates in Vault.
+* An audit trail that names the user, the run, the place and the Vault role.
+* A history of renewal runs, and API routes that start a run and tell its result.
 * An MCP server that only reads unless changes are allowed.
 * ACME with `http-01` and with `dns-01` through Route 53.
 * A container image, Amazon ECS task definitions, a Helm chart and a Python example.
