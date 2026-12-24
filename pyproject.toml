@@ -69,7 +69,7 @@ dependencies = [
 api = [
     "fastapi>=0.168",
     "prometheus-client>=0.27",
-    "pyjwt[crypto]>=2.15",
+    "pyjwt[crypto]>=2.15.1",
     "uvicorn>=0.58",
 ]
 mcp = ["mcp>=2.4,<3"]
@@ -89,7 +89,7 @@ Changelog = "https://github.com/api-py/certmesh/blob/main/CHANGELOG.md"
 dev = [
     "hypothesis>=6.177",
     "httpx>=0.29",
-    "moto[acm,route53,secretsmanager]>=5.2",
+    "moto[acm,route53,secretsmanager]>=5.2.7",
     "mypy>=2.5",
     "pytest>=9.2",
     "pytest-cov>=7.1",
