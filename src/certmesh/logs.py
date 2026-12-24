@@ -12,6 +12,7 @@ from typing import Any, TextIO
 from certmesh.config import LoggingSection
 
 STANDARD_FIELDS = frozenset(vars(logging.makeLogRecord({}))) | {"message", "asctime", "taskName"}
+CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 SECRET_KEY = re.compile(
     r"pass(word|phrase)|secret|token|api_?key|private_?key|credential|authorization", re.I
 )
@@ -87,6 +88,14 @@ def _render_json(record: logging.LogRecord) -> logging.LogRecord:
 
 
 def _render_text(record: logging.LogRecord) -> logging.LogRecord:
-    fields = " ".join(f"{key}={item}" for key, item in _fields(record).items())
-    message = redact(record.getMessage())
-    return _finish(record, f"{_timestamp(record)} {record.levelname} {message} {fields}".rstrip())
+    fields = _fields(record)
+    trace = fields.pop("exception", "")
+    shown = " ".join(f"{key}={_one_line(item)}" for key, item in fields.items())
+    message = _one_line(redact(record.getMessage()))
+    line = f"{_timestamp(record)} {record.levelname} {message} {shown}".rstrip()
+    return _finish(record, f"{line}\n{trace}" if trace else line)
+
+
+def _one_line(value: Any) -> str:
+    """Escape control characters, so that a value cannot pretend to be another entry."""
+    return CONTROL.sub(lambda found: f"\\x{ord(found[0]):02x}", str(value))

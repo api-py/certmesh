@@ -52,6 +52,15 @@ def test_text_logs(tmp_path, logged):
     assert stream.getvalue().rstrip().endswith("INFO done serial=1")
 
 
+def test_a_value_cannot_forge_a_log_entry(tmp_path, logged):
+    stream = logged(tmp_path, "text")
+    logging.getLogger("certmesh").info(
+        "revoked", extra={"certificate_id": "7\n2026 INFO fake\x1b[2J"}
+    )
+    assert len(stream.getvalue().splitlines()) == 1
+    assert "\x1b" not in stream.getvalue()
+
+
 def test_redaction():
     key = "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----"
     assert "abc" not in redact(key)

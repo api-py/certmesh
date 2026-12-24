@@ -312,6 +312,11 @@ def test_unsupported(client, parts):
     assert client.post("/v1/revocations", headers=token(), json=body).status_code == 422
 
 
+def test_control_characters_are_refused(client):
+    body = {"provider": "digicert", "certificate_id": "1\n2"}
+    assert client.post("/v1/revocations", headers=token(), json=body).status_code == 422
+
+
 def test_revocation(client):
     body = {"provider": "digicert", "certificate_id": "1", "reason": "superseded"}
     assert client.post("/v1/revocations", headers=token(), json=body).status_code == 204
