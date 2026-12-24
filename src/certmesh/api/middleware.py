@@ -300,14 +300,7 @@ class RequestIDMiddleware(BaseHTTPMiddleware):
             # Response headers
             if response is not None:
                 response.headers["X-Request-ID"] = request_id
-                # Dashboard HTML pages define their own CSP via <meta> tag
-                # in base.html (allowing CDN scripts/styles/fonts).  Skip
-                # the strict API-oriented CSP for dashboard routes so the
-                # browser respects the meta-tag policy instead.
-                is_dashboard = endpoint.startswith("/dashboard")
                 for header, value in _SECURITY_HEADERS.items():
-                    if is_dashboard and header == "Content-Security-Policy":
-                        continue
                     response.headers[header] = value
 
                 # Signal API key expiry approaching

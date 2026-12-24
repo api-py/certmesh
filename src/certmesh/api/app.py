@@ -14,18 +14,14 @@ Production entrypoint (gunicorn)::
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.staticfiles import StaticFiles
-from fastapi.templating import Jinja2Templates
 from prometheus_client import make_asgi_app
 
 from certmesh import __version__
@@ -163,57 +159,6 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     app.state.aws_required = False
 
-    # Live log buffer for dashboard streaming
-    from certmesh.api.log_buffer import BufferHandler, create_log_buffer
-
-    log_buffer_size = safe_int(os.environ.get("CM_LOG_BUFFER_SIZE"), 1000)
-    log_buffer = create_log_buffer(maxlen=log_buffer_size)
-    log_buffer.set_event_loop(asyncio.get_running_loop())
-    buffer_handler = BufferHandler(log_buffer)
-    buffer_handler.setLevel(logging.DEBUG)
-    logging.getLogger().addHandler(buffer_handler)
-    app.state.log_buffer = log_buffer
-
-    # Dashboard (disabled by default)
-    dashboard_enabled = safe_bool(os.environ.get("CM_DASHBOARD_ENABLED"), default=False)
-    app.state.dashboard_enabled = dashboard_enabled
-    if dashboard_enabled:
-        from certmesh.api.dashboard_state import DashboardStateStore, build_dashboard_state_config
-        from certmesh.api.log_store import LogCapture, LogStore, build_log_store_config
-        from certmesh.api.oauth2_flow import SessionManager, build_oauth2_flow_config
-
-        oauth2_flow_config = build_oauth2_flow_config()
-        app.state.oauth2_flow_config = oauth2_flow_config
-        app.state.session_manager = SessionManager(
-            secret=oauth2_flow_config.session_secret,
-        )
-        dashboard_state_config = build_dashboard_state_config()
-        app.state.dashboard_state = DashboardStateStore(dashboard_state_config)
-
-        # Log store for dashboard log viewer
-        log_store_config = build_log_store_config()
-        log_store = LogStore(log_store_config)
-        app.state.log_store = log_store
-
-        # Attach log capture handler to root logger
-        log_handler = LogCapture(log_store)
-        log_handler.setLevel(logging.DEBUG)
-        logging.getLogger().addHandler(log_handler)
-
-        # Jinja2 templates
-        templates_dir = Path(__file__).parent / "templates"
-        app.state.dashboard_templates = Jinja2Templates(directory=str(templates_dir))
-
-        logger.info(
-            "Dashboard enabled",
-            extra={
-                "oauth2_issuer": oauth2_flow_config.issuer_url or "(not set)",
-                "s3_state_available": app.state.dashboard_state.is_s3_available,
-                "log_store_enabled": log_store_config.enabled,
-                "log_store_s3": log_store.is_s3_available,
-            },
-        )
-
     logger.info(
         "certmesh API started",
         extra={
@@ -221,14 +166,9 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             "api_key_enabled": api_key_config.enabled,
             "rate_limiting": getattr(app.state, "rate_limit_enabled", True),
             "compression": os.environ.get("CM_COMPRESSION_ENABLED", "true"),
-            "dashboard_enabled": dashboard_enabled,
         },
     )
     yield
-
-    # Shutdown: clean up log buffer
-    log_buffer.shutdown()
-    logging.getLogger().removeHandler(buffer_handler)
 
     logger.info("certmesh API shutting down")
 
@@ -296,21 +236,6 @@ def create_app(**kwargs: Any) -> FastAPI:
     app.include_router(venafi.router)
     app.include_router(vault_pki.router)
     app.include_router(acm.router)
-
-    # Dashboard routes (conditionally enabled via CM_DASHBOARD_ENABLED)
-    dashboard_enabled = safe_bool(os.environ.get("CM_DASHBOARD_ENABLED"), default=False)
-    if dashboard_enabled:
-        from certmesh.api.routes.dashboard import router as dashboard_router
-        from certmesh.api.routes.logs import router as logs_router
-
-        app.include_router(dashboard_router)
-        app.include_router(logs_router)
-
-        # Mount static files for dashboard CSS/JS
-        static_dir = Path(__file__).parent / "static"
-        app.mount(
-            "/dashboard/static", StaticFiles(directory=str(static_dir)), name="dashboard_static"
-        )
 
     # Prometheus metrics endpoint — unauthenticated by design (Prometheus scraping).
     # WARNING: Do not expose /metrics to untrusted networks. Use Kubernetes
