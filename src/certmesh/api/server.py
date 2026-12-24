@@ -219,7 +219,8 @@ def create_api(app: App, registry: CollectorRegistry | None = None) -> FastAPI:
             "certificate revoked",
             extra={
                 "provider": body.provider,
-                "certificate_id": body.certificate_id,
+                # Safe for any log format, also when another program embeds the API.
+                "certificate_id": body.certificate_id.replace("\r", "").replace("\n", ""),
                 "reason": body.reason,
                 "request_id": request_id.get(),
             },

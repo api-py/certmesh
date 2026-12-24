@@ -57,7 +57,12 @@ def make_vault_send(
         path, body = _login_request(settings, secret, region)
         try:
             response = anonymous(
-                "POST", f"/v1/auth/{path}", json=body, headers=namespace, idempotent=True
+                "POST",
+                f"/v1/auth/{path}",
+                json=body,
+                headers=namespace,
+                idempotent=True,
+                label=f"login with {settings.auth_method}",  # the path may contain a user name
             )
         except RejectedError as exc:
             raise AuthenticationError(str(exc)) from exc
