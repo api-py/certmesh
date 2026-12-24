@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Literal
@@ -19,6 +19,7 @@ from certmesh.issuance import (
     complete,
     discard,
     explain,
+    load,
     open_requests,
     pending_key,
     prepare,
@@ -137,7 +138,7 @@ def renew(
 ) -> Report:
     """Renew everything that is due.
 
-    Open requests are finished first. One failure never stops the others.
+    Open requests come first. Neither a failure nor a slow order stops the others.
     ``only`` limits the run to these names and ``force`` ignores the dates.
     """
     store = app.store()
@@ -157,59 +158,107 @@ def renew(
     return Report(started, app.runtime.now(), items)
 
 
+@dataclass(frozen=True, slots=True)
+class Job:
+    """One certificate of a run: an open request, a due certificate, or both."""
+
+    key: str
+    name: str
+    provider: str
+    item: Managed | None
+
+
 def _run(
     app: App, store: Store, names: frozenset[str], force: bool, now: datetime, deadline: float
 ) -> Iterator[ReportItem]:
-    open_keys: set[str] = set()
+    """Start everything first and wait afterwards, so that a slow order delays no other."""
+    managed = {pending_key(item.provider, item.name): item for item in inventory(store)}
+    reports: dict[Job, ReportItem] = {}
     for request in open_requests(store):
-        if names and request.name not in names:
-            continue
-        open_keys.add(request.key)
-        yield _attempt(app, store, request, None, deadline)
-    renewed = 0
+        if not names or request.name in names:
+            job = Job(request.key, request.name, request.provider, managed.get(request.key))
+            reports[job] = _look(app, store, job, deadline)
+    looked_at = {job.key for job in reports}
+    started = 0
     for planned, item in _candidates(app, store, names, force, now):
-        if item and pending_key(item.provider, item.name) in open_keys:
+        if item and pending_key(item.provider, item.name) in looked_at:
             continue  # already reported
         if planned.outcome != "due" or item is None:
             yield planned
-        elif renewed >= app.settings.renewal.max_per_run:
+        elif started >= app.settings.renewal.max_per_run:
             yield _outcome(item, "due", "the limit of this run is reached")
         else:
-            renewed += 1
-            yield _attempt(app, store, None, item, deadline)
+            started += 1
+            job = Job(pending_key(item.provider, item.name), item.name, item.provider, item)
+            reports[job] = _start(app, store, job, item, deadline)
+    _wait(app, store, reports, deadline)
+    yield from (_overdue(job, report, app.runtime.now()) for job, report in reports.items())
 
 
-def _attempt(
-    app: App, store: Store, request: Request | None, item: Managed | None, deadline: float
-) -> ReportItem:
-    subject = request or item
-    assert subject is not None
-    remaining = deadline - app.runtime.monotonic()
-    if remaining <= 0:
-        return ReportItem(subject.name, subject.provider, "pending", message="out of time")
+def _start(app: App, store: Store, job: Job, item: Managed, deadline: float) -> ReportItem:
+    if app.runtime.monotonic() >= deadline:
+        return _outcome(item, "failed", "out of time")  # it is due, so somebody has to know
+    wanted = IssueRequest(item.common_name, item.sans, item.name, item.reference)
+    return _step(app, store, job, lambda: prepare(app.desk(), app.provider(item.provider), wanted))
+
+
+def _look(app: App, store: Store, job: Job, deadline: float) -> ReportItem:
+    if app.runtime.monotonic() >= deadline:
+        return _of(job, "pending", "out of time")
+    return _step(app, store, job, lambda: load(store, job.key))
+
+
+def _wait(app: App, store: Store, reports: dict[Job, ReportItem], deadline: float) -> None:
+    """Look at the unfinished requests in turn until all are done or the time is up."""
+    clock, settings = app.runtime, app.settings.issuance
+    until = min(deadline, clock.monotonic() + settings.max_wait_seconds)
+    while waiting := [job for job, report in reports.items() if report.outcome == "pending"]:
+        if clock.monotonic() + settings.poll_interval_seconds > until:
+            return
+        clock.sleep(settings.poll_interval_seconds)
+        for job in waiting:
+            if clock.monotonic() < until:
+                reports[job] = _look(app, store, job, until)
+
+
+def _step(app: App, store: Store, job: Job, find: Callable[[], Request | None]) -> ReportItem:
+    """Take one request as far as it goes without waiting. Never raises."""
     try:
+        request = find()
         if request is None:
-            assert item is not None
-            wanted = IssueRequest(item.common_name, item.sans, item.name, item.reference)
-            request = prepare(app.desk(), app.provider(item.provider), wanted)
-        wait = min(app.settings.issuance.max_wait_seconds, remaining)
-        issued = finish(app, request, max_wait_seconds=wait)
+            return _of(job, "deferred", "another process finished this request")
+        issued = finish(app, request, max_wait_seconds=0)
     except (StillPendingError, ConflictError) as exc:
-        return ReportItem(subject.name, subject.provider, "pending", message=str(exc))
-    except CertmeshError as exc:
+        return _of(job, "pending", str(exc))
+    except Exception as exc:  # whatever goes wrong here must not stop the others
         logger.exception(
-            "renewal failed", extra={"certificate": subject.name, "provider": subject.provider}
+            "renewal failed", extra={"certificate": job.name, "provider": job.provider}
         )
-        if item:
-            _write(store, _with_failure(item, app.runtime.now(), explain(exc)))
-        return ReportItem(
-            subject.name,
-            subject.provider,
-            "failed",
-            getattr(subject, "not_after", None),
-            explain(exc),
-        )
+        if job.item:
+            _note_failure(store, _with_failure(job.item, app.runtime.now(), explain(exc)))
+        return _of(job, "failed", explain(exc))
     return ReportItem(issued.name, issued.provider, "renewed", issued.bundle.not_after)
+
+
+def _note_failure(store: Store, item: Managed) -> None:
+    try:
+        _write(store, item)
+    except CertmeshError as exc:
+        logger.warning("failure not recorded", extra={"reason": str(exc)})
+
+
+def _of(job: Job, outcome: Outcome, message: str) -> ReportItem:
+    not_after = job.item.not_after if job.item else None
+    return ReportItem(job.name, job.provider, outcome, not_after, message)
+
+
+def _overdue(job: Job, report: ReportItem, now: datetime) -> ReportItem:
+    """An order that is still pending when its certificate has expired is a failure."""
+    if report.outcome == "pending" and job.item and job.item.not_after <= now:
+        return replace(
+            report, outcome="failed", message=f"expired while waiting: {report.message}"
+        )
+    return report
 
 
 def _plan(
@@ -234,10 +283,10 @@ def _candidates(
         found, problems = _discover(app, set(managed))
         yield from ((problem, None) for problem in problems)
         selected += [item for item in found if not names or item.name in names]
-    for item in sorted(selected, key=lambda entry: entry.not_after):
-        retry_at = (item.failed_at or datetime.min.replace(tzinfo=UTC)) + timedelta(
-            seconds=settings.retry_after_seconds
-        )
+    never = datetime.min.replace(tzinfo=UTC)
+    # Failed ones queue behind the others, so that they never use up the limit of a run.
+    for item in sorted(selected, key=lambda entry: (entry.failed_at or never, entry.not_after)):
+        retry_at = (item.failed_at or never) + timedelta(seconds=settings.retry_after_seconds)
         if not force and not is_due(settings, item, now):
             yield _outcome(item, "valid"), item
         elif not force and item.failed_at and now < retry_at:
