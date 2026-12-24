@@ -1,6 +1,15 @@
 """Helm chart template rendering tests."""
 
+import shutil
 import subprocess
+from pathlib import Path
+
+import pytest
+
+pytestmark = pytest.mark.skipif(
+    shutil.which("helm") is None or not Path("helm/certmesh/Chart.yaml").exists(),
+    reason="needs the helm binary and the chart",
+)
 
 
 def _helm_template(*set_args: str) -> str:

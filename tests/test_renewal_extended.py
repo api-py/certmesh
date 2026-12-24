@@ -4,7 +4,7 @@ Vault PKI, Venafi error paths, summary logging, and pushgateway metrics push.
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -24,12 +24,12 @@ from certmesh.renewal import (
 
 def _expiring_soon() -> datetime:
     """Return a datetime 5 days from now (within the default 30-day window)."""
-    return datetime.now(timezone.utc) + timedelta(days=5)
+    return datetime.now(UTC) + timedelta(days=5)
 
 
 def _far_future() -> datetime:
     """Return a datetime 365 days from now (outside the default window)."""
-    return datetime.now(timezone.utc) + timedelta(days=365)
+    return datetime.now(UTC) + timedelta(days=365)
 
 
 def _policy(dry_run: bool = False) -> RenewalPolicy:
@@ -301,7 +301,7 @@ class TestCheckVenafi:
         cert = SimpleNamespace(
             guid="g-1234",
             dn="\\VED\\Policy\\example.com",
-            approx_not_after=(datetime.now(timezone.utc) + timedelta(days=3)).isoformat(),
+            approx_not_after=(datetime.now(UTC) + timedelta(days=3)).isoformat(),
         )
         mock_list.return_value = [cert]
         mock_renew.side_effect = VenafiError("renewal denied")
@@ -328,7 +328,7 @@ class TestCheckVenafi:
         cert = SimpleNamespace(
             guid="g-5678",
             dn="\\VED\\Policy\\test.com",
-            approx_not_after=(datetime.now(timezone.utc) + timedelta(days=3)).isoformat(),
+            approx_not_after=(datetime.now(UTC) + timedelta(days=3)).isoformat(),
         )
         mock_list.return_value = [cert]
         mock_renew.return_value = {}

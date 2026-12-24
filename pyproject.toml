@@ -1,19 +1,20 @@
 [build-system]
-requires = ["hatchling", "hatch-vcs"]
+requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
 [project]
 name = "certmesh"
-dynamic = ["version"]
+version = "4.0.0"
 description = "Multi-provider TLS certificate lifecycle management — DigiCert, Venafi TPP, Vault PKI, ACM, Let's Encrypt"
 readme = "README.md"
 license = "MIT"
-requires-python = ">=3.10"
+license-files = ["LICENSE"]
+requires-python = ">=3.13"
 authors = [
-    { name = "Dejan Gregor", email = "sreengineer@users.noreply.github.com" },
+    { name = "Dejan Gregor", email = "5954680+api-py@users.noreply.github.com" },
 ]
 maintainers = [
-    { name = "Dejan Gregor", email = "sreengineer@users.noreply.github.com" },
+    { name = "Dejan Gregor", email = "5954680+api-py@users.noreply.github.com" },
 ]
 keywords = [
     "tls",
@@ -41,13 +42,10 @@ classifiers = [
     "Environment :: Console",
     "Intended Audience :: Developers",
     "Intended Audience :: System Administrators",
-    "License :: OSI Approved :: MIT License",
-    "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
-    "Programming Language :: Python :: 3.11",
-    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3 :: Only",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Topic :: Security :: Cryptography",
     "Topic :: System :: Systems Administration",
     "Topic :: Internet",
@@ -82,41 +80,34 @@ dependencies = [
     "itsdangerous>=2.1.0",
 ]
 
-[project.optional-dependencies]
-dev = [
-    "pytest>=7.4.0",
-    "pytest-cov>=4.1.0",
-    "pytest-mock>=3.12.0",
-    "responses>=0.24.0",
-    "freezegun>=1.3.0",
-    "moto[acm,acm-pca,iam,sts,secretsmanager]>=4.2.0",
-    "ruff>=0.4.0",
-    "pytest-asyncio>=0.23.0",
-    "pytest-playwright>=0.5.0",
-]
-integration = [
-    "vcert>=0.17.0",
-]
-
 [project.scripts]
 certmesh = "certmesh.cli:main"
 
 [project.urls]
-Homepage = "https://github.com/SCGIS-Wales/certmesh"
-Repository = "https://github.com/SCGIS-Wales/certmesh"
-Issues = "https://github.com/SCGIS-Wales/certmesh/issues"
-Documentation = "https://github.com/SCGIS-Wales/certmesh#readme"
-Changelog = "https://github.com/SCGIS-Wales/certmesh/releases"
+Homepage = "https://github.com/api-py/certmesh"
+Repository = "https://github.com/api-py/certmesh"
+Issues = "https://github.com/api-py/certmesh/issues"
+Documentation = "https://github.com/api-py/certmesh#readme"
+Changelog = "https://github.com/api-py/certmesh/blob/main/CHANGELOG.md"
+
+[dependency-groups]
+dev = [
+    "hypothesis>=6.150",
+    "moto[acm,route53,secretsmanager]>=5.1",
+    "mypy>=1.19",
+    "pytest>=9.0",
+    "pytest-asyncio>=1.3",
+    "pytest-cov>=7.0",
+    "pytest-playwright>=0.7",
+    "responses>=0.25.8",
+    "ruff>=0.14",
+    "types-PyYAML>=6.0.12",
+    "types-requests>=2.32.4",
+]
 
 # ---------------------------------------------------------------------------
 # hatch
 # ---------------------------------------------------------------------------
-[tool.hatch.version]
-source = "vcs"
-
-[tool.hatch.build.hooks.vcs]
-version-file = "src/certmesh/_version.py"
-
 [tool.hatch.build.targets.wheel]
 packages = ["src/certmesh"]
 
@@ -124,16 +115,15 @@ packages = ["src/certmesh"]
 "config/config.yaml" = "certmesh/config/config.yaml"
 
 [tool.hatch.build.targets.sdist]
-include = ["src/certmesh/", "config/", "tests/", "README.md", "LICENSE", "pyproject.toml"]
+include = ["/src/certmesh", "/config", "/tests", "/README.md", "/LICENSE", "/pyproject.toml"]
 
 # ---------------------------------------------------------------------------
 # ruff
 # ---------------------------------------------------------------------------
 [tool.ruff]
-target-version = "py310"
+target-version = "py313"
 line-length = 99
 src = ["src", "tests"]
-exclude = ["src/certmesh/_version.py"]
 
 [tool.ruff.lint]
 select = [

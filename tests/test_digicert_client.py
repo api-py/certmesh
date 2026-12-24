@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import io
 import zipfile
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -479,7 +479,7 @@ class TestFilterByExpiry:
         assert len(result) == 1
 
     def test_expires_before_keeps_earlier(self) -> None:
-        before = datetime(2026, 7, 1, tzinfo=timezone.utc)
+        before = datetime(2026, 7, 1, tzinfo=UTC)
         certs = [
             self._make_cert("2026-06-15"),  # expires before cutoff -> keep
             self._make_cert("2026-08-01"),  # expires after cutoff -> drop
@@ -489,7 +489,7 @@ class TestFilterByExpiry:
         assert result[0].valid_till == "2026-06-15"
 
     def test_expires_after_keeps_later(self) -> None:
-        after = datetime(2026, 7, 1, tzinfo=timezone.utc)
+        after = datetime(2026, 7, 1, tzinfo=UTC)
         certs = [
             self._make_cert("2026-06-15"),  # expires before cutoff -> drop
             self._make_cert("2026-08-01"),  # expires after cutoff -> keep
@@ -499,8 +499,8 @@ class TestFilterByExpiry:
         assert result[0].valid_till == "2026-08-01"
 
     def test_both_filters_combined(self) -> None:
-        after = datetime(2026, 3, 1, tzinfo=timezone.utc)
-        before = datetime(2026, 9, 1, tzinfo=timezone.utc)
+        after = datetime(2026, 3, 1, tzinfo=UTC)
+        before = datetime(2026, 9, 1, tzinfo=UTC)
         certs = [
             self._make_cert("2026-01-15"),  # too early -> drop
             self._make_cert("2026-06-15"),  # in range -> keep
@@ -514,24 +514,24 @@ class TestFilterByExpiry:
         certs = [self._make_cert("not-a-date")]
         result = _filter_by_expiry(
             certs,
-            expires_before=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            expires_before=datetime(2026, 1, 1, tzinfo=UTC),
         )
         assert len(result) == 1
 
     def test_empty_list(self) -> None:
-        result = _filter_by_expiry([], expires_before=datetime(2026, 1, 1, tzinfo=timezone.utc))
+        result = _filter_by_expiry([], expires_before=datetime(2026, 1, 1, tzinfo=UTC))
         assert result == []
 
     def test_exact_boundary_excluded_by_expires_before(self) -> None:
         """Cert expiring on the exact cutoff date is excluded (>=)."""
-        cutoff = datetime(2026, 6, 15, tzinfo=timezone.utc)
+        cutoff = datetime(2026, 6, 15, tzinfo=UTC)
         certs = [self._make_cert("2026-06-15")]
         result = _filter_by_expiry(certs, expires_before=cutoff)
         assert len(result) == 0
 
     def test_exact_boundary_excluded_by_expires_after(self) -> None:
         """Cert expiring on the exact cutoff date is excluded (<=)."""
-        cutoff = datetime(2026, 6, 15, tzinfo=timezone.utc)
+        cutoff = datetime(2026, 6, 15, tzinfo=UTC)
         certs = [self._make_cert("2026-06-15")]
         result = _filter_by_expiry(certs, expires_after=cutoff)
         assert len(result) == 0
@@ -636,7 +636,7 @@ class TestListIssuedCertificates:
             digicert_cfg,
             vault_cfg,
             None,
-            expires_before=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            expires_before=datetime(2026, 1, 1, tzinfo=UTC),
         )
         assert len(result) == 1
         assert result[0].common_name == "early.com"
@@ -779,7 +779,7 @@ class TestSearchCertificates:
             digicert_cfg,
             vault_cfg,
             None,
-            expires_after=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            expires_after=datetime(2026, 1, 1, tzinfo=UTC),
         )
         assert len(result) == 0
 
@@ -1495,13 +1495,13 @@ class TestParseDigicertDate:
     """Direct tests for the date parser (previously only tested indirectly)."""
 
     def test_parse_valid_date(self) -> None:
-        from datetime import datetime, timezone
+        from datetime import datetime
 
         from certmesh.providers.digicert_client import _parse_digicert_date
 
         result = _parse_digicert_date("2026-06-15")
-        assert result == datetime(2026, 6, 15, tzinfo=timezone.utc)
-        assert result.tzinfo is timezone.utc
+        assert result == datetime(2026, 6, 15, tzinfo=UTC)
+        assert result.tzinfo is UTC
 
     def test_parse_invalid_format_raises(self) -> None:
         from certmesh.providers.digicert_client import _parse_digicert_date
@@ -1516,9 +1516,9 @@ class TestParseDigicertDate:
             _parse_digicert_date("")
 
     def test_parse_leap_year_date(self) -> None:
-        from datetime import datetime, timezone
+        from datetime import datetime
 
         from certmesh.providers.digicert_client import _parse_digicert_date
 
         result = _parse_digicert_date("2028-02-29")
-        assert result == datetime(2028, 2, 29, tzinfo=timezone.utc)
+        assert result == datetime(2028, 2, 29, tzinfo=UTC)

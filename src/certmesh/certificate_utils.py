@@ -14,7 +14,7 @@ import ipaddress
 import logging
 import os
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 
 import hvac
@@ -514,14 +514,14 @@ def verify_certificate_not_expired(cert_pem: bytes) -> bool:
     Raises:
         CertificateValidationError: If the PEM cannot be parsed.
     """
-    from datetime import datetime, timezone
+    from datetime import datetime
 
     try:
         cert = x509.load_pem_x509_certificate(cert_pem)
     except (ValueError, TypeError) as exc:
         raise CertificateValidationError(f"Cannot parse certificate PEM: {exc}") from exc
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     return cert.not_valid_before_utc <= now <= cert.not_valid_after_utc
 
 

@@ -13,7 +13,7 @@ Key bugs fixed by this test suite:
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -70,8 +70,8 @@ def _make_cert_summary(**overrides: Any) -> ACMCertificateSummary:
         "key_algorithm": "RSA_2048",
         "type": "AMAZON_ISSUED",
         "in_use": True,
-        "not_after": datetime(2026, 6, 15, tzinfo=timezone.utc),
-        "not_before": datetime(2025, 6, 15, tzinfo=timezone.utc),
+        "not_after": datetime(2026, 6, 15, tzinfo=UTC),
+        "not_before": datetime(2025, 6, 15, tzinfo=UTC),
     }
     defaults.update(overrides)
     return ACMCertificateSummary(**defaults)
@@ -87,9 +87,9 @@ def _make_cert_detail(**overrides: Any) -> ACMCertificateDetail:
         "key_algorithm": "RSA_2048",
         "serial": "AA:BB:CC:DD",
         "issuer": "Amazon",
-        "not_before": datetime(2025, 6, 15, tzinfo=timezone.utc),
-        "not_after": datetime(2026, 6, 15, tzinfo=timezone.utc),
-        "created_at": datetime(2025, 6, 15, tzinfo=timezone.utc),
+        "not_before": datetime(2025, 6, 15, tzinfo=UTC),
+        "not_after": datetime(2026, 6, 15, tzinfo=UTC),
+        "created_at": datetime(2025, 6, 15, tzinfo=UTC),
         "renewal_eligibility": "ELIGIBLE",
         "in_use_by": ["arn:aws:elasticloadbalancing:us-east-1:123:loadbalancer/app/my-alb"],
         "failure_reason": "",

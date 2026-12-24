@@ -725,7 +725,7 @@ class TestDigicertOrder:
         bundle = SimpleNamespace(
             common_name="new.example.com",
             serial_number="ccdd",
-            not_after=datetime.datetime(2027, 1, 1, tzinfo=datetime.timezone.utc),
+            not_after=datetime.datetime(2027, 1, 1, tzinfo=datetime.UTC),
         )
         mock_dc = MagicMock()
         mock_dc.OrderRequest = MagicMock()
@@ -936,7 +936,7 @@ class TestVenafiRenew:
         bundle = SimpleNamespace(
             common_name="renew.corp.com",
             serial_number="112233",
-            not_after=datetime.datetime(2027, 6, 15, tzinfo=datetime.timezone.utc),
+            not_after=datetime.datetime(2027, 6, 15, tzinfo=datetime.UTC),
         )
         mock_vn = MagicMock()
         mock_vn.authenticate.return_value = MagicMock()  # session

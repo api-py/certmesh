@@ -5,7 +5,7 @@ from __future__ import annotations
 import dataclasses
 import logging
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, HTTPException, Path, Request, Response
@@ -476,7 +476,7 @@ def _parse_expiry(expiry_str: str) -> datetime | None:
     """Parse a certificate expiry string into a tz-aware datetime, or ``None``."""
     for fmt in _EXPIRY_DATE_FORMATS:
         try:
-            return datetime.strptime(expiry_str, fmt).replace(tzinfo=timezone.utc)
+            return datetime.strptime(expiry_str, fmt).replace(tzinfo=UTC)
         except ValueError:
             continue
     return None

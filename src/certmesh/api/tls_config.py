@@ -178,7 +178,7 @@ def create_ssl_context(config: TLSConfig) -> ssl.SSLContext | None:
         try:
             ctx.load_verify_locations(config.ca_file)
             logger.info("TLS CA bundle loaded", extra={"ca_file": config.ca_file})
-        except Exception:  # noqa: BLE001 - CA loading is optional; log and continue
+        except Exception:
             logger.warning(
                 "Could not load CA bundle, continuing without",
                 extra={"ca_file": config.ca_file},

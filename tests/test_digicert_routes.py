@@ -8,7 +8,7 @@ positional and keyword arguments.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -99,7 +99,7 @@ def _make_bundle(**overrides: Any) -> CertificateBundle:
         "certificate_pem_b64": "REFURS0=",
         "serial_number": "AABB1122",
         "common_name": "test.example.com",
-        "not_after": datetime(2025, 12, 31, tzinfo=timezone.utc),
+        "not_after": datetime(2025, 12, 31, tzinfo=UTC),
         "source_id": "5001",
     }
     defaults.update(overrides)

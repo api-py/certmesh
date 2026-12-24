@@ -42,7 +42,7 @@ class TestCertificateBundleCreation:
         self_signed_cert_pem: bytes,
         private_key_pem: bytes,
     ) -> None:
-        now = datetime.datetime.now(datetime.timezone.utc)
+        now = datetime.datetime.now(datetime.UTC)
         bundle = CertificateBundle(
             certificate_pem=self_signed_cert_pem.decode("utf-8"),
             private_key_pem=private_key_pem.decode("utf-8"),
@@ -64,7 +64,7 @@ class TestCertificateBundleCreation:
         self_signed_cert_pem: bytes,
         private_key_pem: bytes,
     ) -> None:
-        now = datetime.datetime.now(datetime.timezone.utc)
+        now = datetime.datetime.now(datetime.UTC)
         bundle = CertificateBundle(
             certificate_pem=self_signed_cert_pem.decode("utf-8"),
             private_key_pem=private_key_pem.decode("utf-8"),
@@ -82,7 +82,7 @@ class TestCertificateBundleCreation:
         self_signed_cert_pem: bytes,
         private_key_pem: bytes,
     ) -> None:
-        now = datetime.datetime.now(datetime.timezone.utc)
+        now = datetime.datetime.now(datetime.UTC)
         bundle = CertificateBundle(
             certificate_pem=self_signed_cert_pem.decode("utf-8"),
             private_key_pem=private_key_pem.decode("utf-8"),
@@ -374,7 +374,7 @@ class TestEdgeCases:
         self_signed_cert_pem: bytes,
         private_key_pem: bytes,
     ) -> None:
-        now = datetime.datetime.now(datetime.timezone.utc)
+        now = datetime.datetime.now(datetime.UTC)
         bundle = CertificateBundle(
             certificate_pem=self_signed_cert_pem.decode("utf-8"),
             private_key_pem=private_key_pem.decode("utf-8"),

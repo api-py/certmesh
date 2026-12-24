@@ -7,7 +7,7 @@ and returns the expected response shapes.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -101,7 +101,7 @@ def _make_bundle(**overrides: Any) -> CertificateBundle:
         "certificate_pem_b64": "REFURS0=",
         "serial_number": "AABB1122",
         "common_name": "web1.example.com",
-        "not_after": datetime(2026, 6, 15, tzinfo=timezone.utc),
+        "not_after": datetime(2026, 6, 15, tzinfo=UTC),
         "source_id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
     }
     defaults.update(overrides)

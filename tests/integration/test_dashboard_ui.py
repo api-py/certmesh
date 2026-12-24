@@ -22,7 +22,7 @@ import os
 import socket
 import threading
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -40,7 +40,7 @@ _CHROMIUM_PATH = "/root/.cache/ms-playwright/chromium-1194/chrome-linux/chrome"
 # Test certificate data
 # ---------------------------------------------------------------------------
 
-_NOW = datetime.now(tz=timezone.utc)
+_NOW = datetime.now(tz=UTC)
 
 MOCK_CERTIFICATES: list[dict[str, Any]] = [
     {
@@ -176,18 +176,14 @@ async def _mock_api_certificates(request: Request) -> Any:
         1
         for c in MOCK_CERTIFICATES
         if 0
-        < (
-            datetime.strptime(c["not_after"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
-            - _NOW
-        ).days
+        < (datetime.strptime(c["not_after"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC) - _NOW).days
         <= 30
     )
     expired = sum(
         1
         for c in MOCK_CERTIFICATES
         if (
-            datetime.strptime(c["not_after"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
-            - _NOW
+            datetime.strptime(c["not_after"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC) - _NOW
         ).days
         < 0
     )
@@ -215,7 +211,7 @@ async def _mock_api_timeline(request: Request) -> Any:
     if not session or "user" not in session:
         return JSONResponse(content={"detail": "Not authenticated"}, status_code=401)
 
-    now = datetime.now(tz=timezone.utc)
+    now = datetime.now(tz=UTC)
     buckets: dict[str, list[dict[str, Any]]] = {
         "expired": [],
         "critical": [],
@@ -226,9 +222,7 @@ async def _mock_api_timeline(request: Request) -> Any:
     }
 
     for cert in MOCK_CERTIFICATES:
-        expiry = datetime.strptime(cert["not_after"], "%Y-%m-%dT%H:%M:%SZ").replace(
-            tzinfo=timezone.utc
-        )
+        expiry = datetime.strptime(cert["not_after"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
         days = (expiry - now).days
         if days < 0:
             buckets["expired"].append(cert)
@@ -350,7 +344,7 @@ async def _mock_inject_test_logs(request: Request) -> Any:
         for entry in sample_entries:
             log_store.add(
                 LogRecord(
-                    timestamp=datetime.fromtimestamp(entry.timestamp, tz=timezone.utc).isoformat(),
+                    timestamp=datetime.fromtimestamp(entry.timestamp, tz=UTC).isoformat(),
                     level=entry.level,
                     logger_name=entry.logger_name,
                     message=entry.message,

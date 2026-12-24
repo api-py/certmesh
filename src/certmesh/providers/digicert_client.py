@@ -36,7 +36,7 @@ import uuid
 import zipfile
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 import hvac
@@ -419,7 +419,7 @@ def _base_url(digicert_cfg: JsonDict) -> str:
 
 def _parse_digicert_date(date_str: str) -> datetime:
     """Parse a DigiCert date string (``YYYY-MM-DD``) into a tz-aware datetime."""
-    return datetime.strptime(date_str, _DIGICERT_DATE_FMT).replace(tzinfo=timezone.utc)
+    return datetime.strptime(date_str, _DIGICERT_DATE_FMT).replace(tzinfo=UTC)
 
 
 def _filter_by_expiry(

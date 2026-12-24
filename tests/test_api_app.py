@@ -46,7 +46,7 @@ class TestCreateApp:
         monkeypatch.setenv("CM_OAUTH2_ENABLED", "false")
         monkeypatch.setenv("CM_RATE_LIMIT_ENABLED", "false")
         app = create_app()
-        paths = [route.path for route in app.routes]
+        paths = app.openapi()["paths"]
         assert "/api/v1/auth/token" in paths
         assert "/api/v1/auth/token/refresh" in paths
         assert "/api/v1/auth/token/revoke" in paths
