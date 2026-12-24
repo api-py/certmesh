@@ -7,11 +7,13 @@ import logging
 import shutil
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
+from certmesh import audit
 from certmesh.aws import AwsCall
-from certmesh.config import VaultSection
+from certmesh.config import OutputSection, VaultSection
 from certmesh.errors import CertmeshError, DeliveryError, NotFoundError, RejectedError
 from certmesh.files import make_directory, point_to, write_atomic
 from certmesh.models import Bundle
@@ -32,16 +34,22 @@ FILE_NAMES = {
 
 @dataclass(frozen=True, slots=True)
 class Destination:
-    """A place for certificates. ``check`` runs before anything is ordered."""
+    """A place for certificates. ``check`` runs before anything is ordered.
+
+    ``write`` gets the provider, the name and the bundle and returns the location.
+    ``facts`` is what the audit trail should know about the place.
+    """
 
     name: str
     check: Callable[[], object]
-    write: Callable[[str, Bundle], str]
+    write: Callable[[str, str, Bundle], str]
+    facts: Callable[[], Mapping[str, Any]] = dict
 
 
 def deliver(
     destinations: tuple[Destination, ...],
     policy: Literal["all", "any"],
+    provider: str,
     name: str,
     bundle: Bundle,
 ) -> dict[str, str]:
@@ -49,9 +57,23 @@ def deliver(
     locations: dict[str, str] = {}
     failures: list[str] = []
     for destination in destinations:
+        event: dict[str, Any] = {
+            "provider": provider,
+            "certificate": name,
+            "serial": bundle.serial,
+            "not_after": bundle.not_after.isoformat(),
+            "destination": destination.name,
+        }
         try:
-            locations[destination.name] = destination.write(name, bundle)
+            locations[destination.name] = destination.write(provider, name, bundle)
+            location = locations[destination.name]
+            audit.record(
+                "certificate_delivered", **event, location=location, **destination.facts()
+            )
         except CertmeshError as exc:
+            audit.record(
+                "delivery_failed", failed=True, **event, reason=str(exc), **destination.facts()
+            )
             logger.exception(
                 "delivery failed", extra={"destination": destination.name, "certificate": name}
             )
@@ -72,7 +94,7 @@ def filesystem_destination(base: Path, keep_versions: int) -> Destination:
         write_atomic(base / ".check", "")
         (base / ".check").unlink(missing_ok=True)
 
-    def write(name: str, bundle: Bundle) -> str:
+    def write(_provider: str, name: str, bundle: Bundle) -> str:
         home = base / name
         version = f"{bundle.not_before:%Y%m%dT%H%M%S}-{bundle.serial[-16:]}"
         target = home / "versions" / version
@@ -89,19 +111,42 @@ def filesystem_destination(base: Path, keep_versions: int) -> Destination:
     return Destination("filesystem", check, write)
 
 
-def vault_destination(send: Send, settings: VaultSection, base: str) -> Destination:
+def vault_destination(
+    send: Send,
+    settings: VaultSection,
+    output: OutputSection,
+    facts: Callable[[], Mapping[str, Any]] = dict,
+) -> Destination:
     """One secret per certificate in a Vault KV engine."""
+    own = {name.replace("_", "-"): path for name, path in output.vault_paths.model_dump().items()}
+    names: dict[str, str] = output.vault_fields.model_dump()
 
-    def write(name: str, bundle: Bundle) -> str:
-        path = f"{base}/{name}"
-        value = _document(bundle)
+    def write(provider: str, name: str, bundle: Bundle) -> str:
+        path = vault_path(
+            own.get(provider) or output.vault_path, provider, name, bundle.not_before
+        )
+        value = {names[key]: text for key, text in _document(bundle).items() if names[key]}
         kv_write(send, settings, path, value)
         stored = kv_read(send, settings, path)
         if stored is None or stored[0] != value:
             raise DeliveryError(f"vault: {path} differs after writing")
         return f"{settings.kv_mount}/{path}"
 
-    return Destination("vault", lambda: kv_list(send, settings, base), write)
+    def check() -> None:
+        kv_list(send, settings, output.vault_path.partition("{")[0].rpartition("/")[0])
+
+    return Destination("vault", check, write, facts)
+
+
+def vault_path(template: str, provider: str, name: str, start: datetime) -> str:
+    """Fill in a path. The start of the validity never changes, so a repeated write hits it again."""
+    return template.format(
+        provider=provider,
+        name=name,
+        year=f"{start:%Y}",
+        month=f"{start:%m}",
+        date=f"{start:%Y-%m-%d}",
+    )
 
 
 def secrets_manager_destination(call: AwsCall, base: str) -> Destination:
@@ -110,7 +155,7 @@ def secrets_manager_destination(call: AwsCall, base: str) -> Destination:
     def check() -> None:
         call("list_secrets", MaxResults=1)
 
-    def write(name: str, bundle: Bundle) -> str:
+    def write(_provider: str, name: str, bundle: Bundle) -> str:
         secret = f"{base}/{name}"
         text = json.dumps(_document(bundle), sort_keys=True)
         value = {"SecretString": text, "ClientRequestToken": content_token(text)}

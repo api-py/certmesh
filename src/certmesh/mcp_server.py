@@ -19,10 +19,11 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
-from certmesh import __version__
+from certmesh import __version__, audit, history
 from certmesh.app import App
 from certmesh.config import ProviderName
 from certmesh.errors import CertmeshError, InputError
+from certmesh.files import safe_name
 from certmesh.issuance import explain, open_requests
 from certmesh.models import CertificateQuery, IssueRequest, RevocationReason
 from certmesh.renewal import inventory, issue, renew
@@ -93,6 +94,17 @@ def create_mcp_server(app: App) -> MCPServer[Any]:
 
     @server.tool(annotations=LOOKS)
     @_reported
+    def renewal_history(
+        name: Annotated[str, Field(description="Only what happened to this certificate")] = "",
+        limit: Annotated[int, Field(ge=1, le=100)] = 10,
+    ) -> list[dict[str, Any]]:
+        """Past renewal runs with their problems, the latest first."""
+        wanted = safe_name(name) if name else ""
+        found = history.runs(app.store(), app.runtime.now(), certificate=wanted)
+        return [asdict(run) for run in found[:limit]]
+
+    @server.tool(annotations=LOOKS)
+    @_reported
     def open_certificate_requests() -> list[dict[str, str]]:
         """Requests that were sent and are not finished."""
         shown = ("name", "provider", "common_name", "stage", "reference", "created_at", "message")
@@ -123,9 +135,11 @@ def _add_changes(server: MCPServer[Any], app: App) -> None:
 
     @server.tool(annotations=CHANGES)
     @_reported
-    def renew_due_certificates() -> list[dict[str, Any]]:
-        """Renew every managed certificate that is due."""
-        return [asdict(item) for item in renew(app).items]
+    def renew_due_certificates(
+        providers: list[ProviderName] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Renew every managed certificate that is due, optionally of some providers only."""
+        return [asdict(item) for item in renew(app, providers=providers or ()).items]
 
     @server.tool(annotations=DESTROYS)
     @_reported
@@ -140,6 +154,9 @@ def _add_changes(server: MCPServer[Any], app: App) -> None:
         if operation is None:
             raise InputError(f"{provider} cannot revoke certificates")
         operation(certificate_id, reason, comment)
+        audit.record(
+            "certificate_revoked", provider=provider, certificate_id=certificate_id, reason=reason
+        )
         return f"{certificate_id} is revoked"
 
 
@@ -149,7 +166,8 @@ def _reported[**P, T](tool: Callable[P, T]) -> Callable[P, T]:
     @wraps(tool)
     def wrapped(*args: P.args, **kwargs: P.kwargs) -> T:
         try:
-            return tool(*args, **kwargs)
+            with audit.acting(audit.local_user("mcp")):
+                return tool(*args, **kwargs)
         except CertmeshError as exc:
             raise ToolError(explain(exc)) from exc
 

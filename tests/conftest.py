@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from certmesh import audit
 from tests.helpers import Authority, Clock, make_authority
 
 
@@ -34,6 +35,13 @@ def restore_logging() -> Iterator[None]:
     for logger, handlers, level in before:
         logger.handlers[:] = handlers
         logger.setLevel(level)
+
+
+@pytest.fixture(autouse=True)
+def restore_actor() -> Iterator[None]:
+    """A command acts for its user until the process ends. The next test is somebody else."""
+    with audit.acting(audit.Actor()):
+        yield
 
 
 @pytest.fixture

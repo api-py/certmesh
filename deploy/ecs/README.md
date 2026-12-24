@@ -28,5 +28,9 @@ ECS can stop a Fargate task at any time. Nothing of value lives in it:
 * Two runs at the same time are harmless. The second one finds the lease taken
   and exits with code 6, "try again later".
 
+A slow authority can have a schedule of its own: add `--provider venafi` to the command of
+a second schedule. To export certificates from ACM, set `CM_ACM_EXPORT` and give the task role
+`acm:ListCertificates` and `acm:ExportCertificate`.
+
 Exit code 7 means that some certificates have a problem and the rest are fine. Alarm
 on that code, or on `certmesh_renewal_success` when you use a Pushgateway.

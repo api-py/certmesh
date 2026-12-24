@@ -7,6 +7,7 @@ authority.
 
 from __future__ import annotations
 
+import secrets
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -53,7 +54,7 @@ class AcmOperations:
     request: Callable[[IssueRequest, bool], str]
     records: Callable[[str], list[dict[str, str]]]
     publish: Callable[[str], int]
-    export: Callable[[str, str], Bundle]
+    export: Callable[[str], Bundle]
     renew: Callable[[str], None]
     delete: Callable[[str], None]
 
@@ -161,7 +162,9 @@ def make_acm_operations(call: AwsCall, route53: AwsCall, settings: AcmSection) -
         )
         return len(changes)
 
-    def export(certificate_id: str, passphrase: str) -> Bundle:
+    def export(certificate_id: str) -> Bundle:
+        # Protects the key on its way to this process only, so nobody needs to know it.
+        passphrase = secrets.token_urlsafe(48)
         body = call(
             "export_certificate",
             CertificateArn=certificate_id,
@@ -258,7 +261,10 @@ def make_acm_pca(call: AwsCall, settings: AcmPcaSection) -> Provider:
 
 def _summary(entry: dict[str, Any]) -> Certificate:
     arn = str(entry["CertificateArn"])
+    # The listing and the description name this option differently.
+    option = entry.get("ExportOption") or (entry.get("Options") or {}).get("Export")
     details = {
+        "exportable": str(entry.get("Type") == "PRIVATE" or option == "ENABLED").lower(),
         "type": str(entry.get("Type", "")),
         "in_use": str(entry.get("InUse", bool(entry.get("InUseBy")))).lower(),
         "renewal": str(entry.get("RenewalEligibility", "")),

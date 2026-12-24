@@ -23,6 +23,7 @@ Commands:
   config      Look at the configuration.
   download    Print a certificate and its chain as PEM.
   forget      Stop renewing a certificate.
+  history     Show past renewal runs, whoever started them.
   issue       Issue a certificate and deliver it to the configured destinations.
   list        List the certificates at a provider.
   managed     List the certificates certmesh keeps renewing.
@@ -207,6 +208,21 @@ Usage: certmesh forget [OPTIONS] NAME
 
 Options:
   -h, --help  Show this message and exit.
+```
+
+## certmesh history
+
+```text
+Usage: certmesh history [OPTIONS]
+
+  Show past renewal runs, whoever started them.
+
+Options:
+  --name TEXT                     Only what happened to this certificate.
+  --provider [digicert|venafi|vault-pki|acm|acm-pca|acme]
+                                  Only this provider.
+  --limit INTEGER RANGE           [default: 10; 1<=x<=100]
+  -h, --help                      Show this message and exit.
 ```
 
 ## certmesh issue

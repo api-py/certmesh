@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
+from typing import get_args
 from urllib.parse import quote
 
 import requests
 
 from certmesh.config import Settings
-from certmesh.renewal import Outcome, Report
+from certmesh.report import Outcome, Report
 from certmesh.resilience import Upstream
 from certmesh.transport import make_send
 
-OUTCOMES: tuple[Outcome, ...] = ("renewed", "due", "valid", "pending", "deferred", "failed")
+OUTCOMES: tuple[Outcome, ...] = get_args(Outcome)
 
 
 def render(report: Report) -> str:

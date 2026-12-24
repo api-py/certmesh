@@ -53,15 +53,19 @@ def on_vault(tmp_path, vault: Vault) -> App:
         CM_STATE_BACKEND="vault",
         CM_STATE_VAULT_PATH=f"certmesh/{tmp_path.name}/state",
         CM_OUTPUT_DESTINATIONS="vault",
-        CM_OUTPUT_VAULT_PATH=f"certmesh/{tmp_path.name}/certs",
+        CM_OUTPUT_VAULT_PATH=f"certmesh/{tmp_path.name}/certs/{{name}}",
     )
 
 
-def test_a_container_needs_no_disk(on_vault: App, vault: Vault, tmp_path: Path):
+def test_a_container_needs_no_disk(on_vault: App, vault: Vault, tmp_path: Path, caplog):
+    caplog.set_level("INFO", "certmesh.audit")
     issued = issue(on_vault, "vault-pki", IssueRequest("a.example", ("b.example",)))
     stored = vault.call("GET", f"secret/data/certmesh/{tmp_path.name}/certs/a.example")
     assert stored["data"]["data"]["private_key"] == issued.bundle.private_key_pem
     assert issued.bundle.sans == ("a.example", "b.example")
+    [delivered] = [item for item in caplog.records if item.name == "certmesh.audit"]
+    assert (delivered.event, delivered.vault_role) == ("certificate_delivered", "token")
+    assert delivered.vault_version[0].isdigit()
     report = renew(on_vault, only=["a.example"], force=True)
     assert [item.outcome for item in report.items] == ["renewed"]
     [managed] = inventory(on_vault.store())

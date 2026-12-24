@@ -22,7 +22,7 @@ import click
 import yaml
 from click.shell_completion import get_completion_class
 
-from certmesh import __version__
+from certmesh import __version__, audit, history
 from certmesh.app import App, open_app
 from certmesh.config import ProviderName, RemoteSection, default_text, load_settings
 from certmesh.errors import (
@@ -42,7 +42,8 @@ from certmesh.logs import configure_logging, redact_fields
 from certmesh.models import CertificateQuery, IssueRequest, RevocationReason
 from certmesh.portforward import forwarded
 from certmesh.pushgateway import push
-from certmesh.renewal import Report, finish, forget, inventory, issue, renew
+from certmesh.renewal import finish, forget, inventory, issue, renew
+from certmesh.report import Report
 from certmesh.resilience import make_upstream
 
 logger = logging.getLogger(__name__)
@@ -165,6 +166,7 @@ def cli(ctx: click.Context, config_file: Path | None, remote: str | None, as_jso
             )
         return opened[0]
 
+    audit.become(audit.local_user("cli"))
     ctx.obj = {"app": get_app, "json": as_json, "config_file": config_file}
 
 
@@ -267,6 +269,9 @@ def revoke(
     """Revoke a certificate."""
     operation = _supported(_app(ctx).provider(provider).revoke, provider, "revoke")
     operation(certificate_id, reason, comment)
+    audit.record(
+        "certificate_revoked", provider=provider, certificate_id=certificate_id, reason=reason
+    )
     click.echo(f"{certificate_id} is revoked.")
 
 
@@ -306,6 +311,35 @@ def renew_command(
         found = report.count("due") + report.count("pending")
         return Exit.WORK_FOUND if found else Exit.SUCCESS
     return Exit.SUCCESS
+
+
+@cli.command("history")
+@click.option("--name", default="", help="Only what happened to this certificate.")
+@click.option("--provider", type=PROVIDERS, help="Only this provider.")
+@click.option("--limit", type=click.IntRange(1, 100), default=10, show_default=True)
+@click.pass_context
+def history_command(ctx: click.Context, name: str, provider: str | None, limit: int) -> None:
+    """Show past renewal runs, whoever started them."""
+    app = _app(ctx)
+    wanted = safe_name(name) if name else ""
+    found = history.runs(
+        app.store(), app.runtime.now(), provider=provider or "", certificate=wanted
+    )[:limit]
+    if wanted or provider:
+        events = [{"started_at": run.started_at, **item} for run in found for item in run.items]
+        _show(ctx, events, ("started_at", "name", "provider", "outcome", "not_after", "message"))
+        return
+    if ctx.obj["json"]:
+        _show(ctx, found, ())
+        return
+    rows = [
+        {
+            **asdict(run),
+            "result": ", ".join(f"{total} {outcome}" for outcome, total in run.counts.items()),
+        }
+        for run in found
+    ]
+    _show(ctx, rows, ("started_at", "id", "state", "source", "user_name", "result", "message"))
 
 
 @cli.command()
@@ -355,6 +389,7 @@ def abandon(ctx: click.Context, provider: str, name: str) -> None:
     if request is None:
         raise NotFoundError(f"{provider} has no open request named {name}")
     discard(store, request)
+    audit.record("request_abandoned", provider=provider, certificate=name, request=request.key)
     click.echo(f"The request for {name} is gone.")
 
 
@@ -375,6 +410,7 @@ def managed(ctx: click.Context) -> None:
 def forget_command(ctx: click.Context, name: str) -> None:
     """Stop renewing a certificate."""
     forget(_app(ctx).store(), name)
+    audit.record("certificate_forgotten", certificate=name)
     click.echo(f"{name} is no longer renewed.")
 
 
@@ -417,12 +453,9 @@ def acm_records(ctx: click.Context, certificate_id: str, publish: bool) -> None:
 def acm_export(ctx: click.Context, certificate_id: str, name: str) -> None:
     """Export certificate and key to the configured destinations."""
     app = _app(ctx)
-    passphrase = app.secret("CM_ACM_EXPORT_PASSPHRASE")
-    if not passphrase:
-        raise ConfigurationError("CM_ACM_EXPORT_PASSPHRASE is not set")
-    bundle = app.acm().export(certificate_id, passphrase)
+    bundle = app.acm().export(certificate_id)
     target = safe_name(name or bundle.common_name)
-    locations = app.deliver(target, bundle)
+    locations = app.deliver("acm", target, bundle)
     _print_issued(Issued(target, "acm", certificate_id, certificate_id, bundle, locations))
 
 
@@ -442,6 +475,7 @@ def acm_renew(ctx: click.Context, certificate_id: str) -> None:
 def acm_delete(ctx: click.Context, certificate_id: str) -> None:
     """Delete a certificate from ACM."""
     _app(ctx).acm().delete(certificate_id)
+    audit.record("certificate_deleted", provider="acm", certificate_id=certificate_id)
     click.echo(f"{certificate_id} is deleted.")
 
 

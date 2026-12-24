@@ -9,15 +9,16 @@ from __future__ import annotations
 import difflib
 import logging
 import os
+import re
 import types
 import typing
 from collections.abc import Iterator, Mapping
 from importlib.resources import files
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, Self
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
 from pydantic import ValidationError as SchemaError
 
 from certmesh.errors import ConfigurationError
@@ -30,7 +31,6 @@ TRUE_WORDS = frozenset({"1", "true", "yes", "on"})
 FALSE_WORDS = frozenset({"0", "false", "no", "off"})
 SECRET_NAMES = frozenset(
     {
-        "CM_ACM_EXPORT_PASSPHRASE",
         "CM_DIGICERT_API_KEY",
         "CM_REMOTE_TOKEN",
         "CM_VAULT_PASSWORD",
@@ -49,6 +49,8 @@ KeyType = Literal["rsa-2048", "rsa-3072", "rsa-4096", "ec-p256", "ec-p384"]
 Positive = Annotated[float, Field(gt=0)]
 Count = Annotated[int, Field(ge=1)]
 Port = Annotated[int, Field(ge=1, le=65535)]
+PATH_PLACEHOLDERS = ("provider", "name", "year", "month", "date")
+VAULT_PATH = re.compile(r"[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*")
 
 
 class Section(BaseModel):
@@ -100,6 +102,7 @@ class RenewalSection(Section):
     run_deadline_seconds: Positive
     pushgateway_url: Annotated[str, Field(pattern=r"^(https?://.+)?$")]
     pushgateway_instance: str
+    history_runs: Count
 
 
 class StateSection(Section):
@@ -110,12 +113,61 @@ class StateSection(Section):
     request_retention_days: Count
 
 
+def _path_template(value: str) -> str:
+    """Accept a Vault path whose placeholders are known and that tells certificates apart."""
+    if not value:
+        return value
+    try:
+        filled = value.format(**dict.fromkeys(PATH_PLACEHOLDERS, "x"))
+    except (KeyError, IndexError, ValueError, AttributeError) as exc:
+        known = ", ".join(f"{{{name}}}" for name in PATH_PLACEHOLDERS)
+        raise ValueError(f"the placeholders are {known}") from exc
+    if "{name}" not in value:
+        raise ValueError("it must contain {name}, or certificates overwrite each other")
+    if not VAULT_PATH.fullmatch(filled) or ".." in filled.split("/"):
+        raise ValueError(
+            "use letters, digits, dots, hyphens and underscores between single slashes"
+        )
+    return value
+
+
+PathTemplate = Annotated[str, AfterValidator(_path_template)]
+
+
+class VaultPathsSection(Section):
+    digicert: PathTemplate
+    venafi: PathTemplate
+    vault_pki: PathTemplate
+    acm: PathTemplate
+    acm_pca: PathTemplate
+    acme: PathTemplate
+
+
+class VaultFieldsSection(Section):
+    certificate: str
+    chain: str
+    fullchain: str
+    private_key: str
+    common_name: str
+    serial: str
+    not_after: str
+
+    @model_validator(mode="after")
+    def _distinct(self) -> Self:
+        used = [name for name in self.model_dump().values() if name]
+        if len(used) != len(set(used)):
+            raise ValueError("two fields have the same name")
+        return self
+
+
 class OutputSection(Section):
     destinations: Annotated[tuple[Backend, ...], Field(min_length=1)]
     success_policy: Literal["all", "any"]
     filesystem_path: str
     filesystem_keep_versions: Annotated[int, Field(ge=0)]
-    vault_path: str
+    vault_path: Annotated[PathTemplate, Field(min_length=1)]
+    vault_paths: VaultPathsSection
+    vault_fields: VaultFieldsSection
     secrets_manager_prefix: str
 
 
@@ -173,6 +225,8 @@ class AwsSection(Section):
 class AcmSection(Section):
     key_algorithm: str
     validation_method: Literal["DNS", "EMAIL"]
+    export: tuple[str, ...]
+    export_alarm_days: Annotated[int, Field(ge=0)]
     hosted_zone_id: Annotated[str, Field(pattern=r"^[A-Z0-9]*$")]
 
 
@@ -205,6 +259,7 @@ class ApiAuthSection(Section):
     issuer: str
     audience: str
     scope_claim: Literal["scope", "scp", "roles"]
+    user_name_claims: tuple[str, ...]
     read_scope: str
     write_scope: str
     admin_scope: str
@@ -220,6 +275,7 @@ class ApiSection(Section):
     max_body_bytes: Count
     background_requests: Count
     direct_requests: Count
+    renewal_deadline_seconds: Positive
     shutdown_seconds: Count
     docs_enabled: bool
     readiness_interval_seconds: Positive

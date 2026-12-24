@@ -8,7 +8,8 @@ from __future__ import annotations
 import logging
 import math
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass
 from typing import Any
 
 import jwt
@@ -25,12 +26,22 @@ ALGORITHMS = ["RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES
 LEEWAY_SECONDS = 30
 UNKNOWN_KEY_PAUSE_SECONDS = 30.0
 
-Validate = Callable[[str], frozenset[str]]
+
+@dataclass(frozen=True, slots=True)
+class Caller:
+    """Who sent a valid token, and what the token allows."""
+
+    scopes: frozenset[str]
+    user: str = ""
+    user_name: str = ""
+
+
+Validate = Callable[[str], Caller]
 Keys = Mapping[str, jwt.PyJWK]
 
 
 def make_validator(settings: ApiAuthSection, send: Send, runtime: Runtime) -> Validate:
-    """Create the function that turns a token into its scopes or raises."""
+    """Create the function that turns a token into its caller or raises."""
     if not settings.issuer.startswith("https://") or not settings.audience:
         raise ConfigurationError(
             "api.auth.issuer (CM_API_AUTH_ISSUER) must be an https address and "
@@ -38,7 +49,7 @@ def make_validator(settings: ApiAuthSection, send: Send, runtime: Runtime) -> Va
         )
     key_for = _key_source(settings, send, runtime)
 
-    def validate(token: str) -> frozenset[str]:
+    def validate(token: str) -> Caller:
         try:
             header = jwt.get_unverified_header(token)
             claims = jwt.decode(
@@ -53,9 +64,17 @@ def make_validator(settings: ApiAuthSection, send: Send, runtime: Runtime) -> Va
         except jwt.PyJWTError as exc:
             raise AuthenticationError(f"the token is not valid: {type(exc).__name__}") from exc
         value = claims.get(settings.scope_claim) or ()
-        return frozenset(value.split() if isinstance(value, str) else map(str, value))
+        return Caller(
+            frozenset(value.split() if isinstance(value, str) else map(str, value)),
+            user=_first(claims, ("sub", "client_id", "azp")),
+            user_name=_first(claims, settings.user_name_claims),
+        )
 
     return validate
+
+
+def _first(claims: Mapping[str, Any], names: Iterable[str]) -> str:
+    return next((str(claims[name]) for name in names if claims.get(name)), "")
 
 
 def _key_source(

@@ -15,7 +15,7 @@
   "containerDefinitions": [
     {
       "name": "certmesh",
-      "image": "ghcr.io/api-py/certmesh:4.0.0",
+      "image": "ghcr.io/scgis-wales/certmesh:4.0.0",
       "essential": true,
       "command": [
         "renew"

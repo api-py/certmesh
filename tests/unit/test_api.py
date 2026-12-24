@@ -26,7 +26,8 @@ from certmesh.errors import (
     TransientError,
 )
 from certmesh.issuance import open_requests
-from certmesh.models import Certificate
+from certmesh.models import Certificate, IssueRequest
+from certmesh.renewal import issue
 from tests.helpers import FakeProvider, app_for
 
 ISSUER = "https://id.example"
@@ -355,9 +356,69 @@ def test_control_characters_are_refused(client):
     assert client.post("/v1/revocations", headers=token(), json=body).status_code == 422
 
 
-def test_revocation(client):
+def test_revocation(client, caplog):
+    caplog.set_level("INFO", "certmesh.audit")
     body = {"provider": "digicert", "certificate_id": "1", "reason": "superseded"}
-    assert client.post("/v1/revocations", headers=token(), json=body).status_code == 204
+    headers = token(sub="u-1", email="ann@example.com")
+    assert client.post("/v1/revocations", headers=headers, json=body).status_code == 204
+    [event] = [item for item in caplog.records if item.name == "certmesh.audit"]
+    assert (event.event, event.source) == ("certificate_revoked", "api")
+    assert (event.user, event.user_name) == ("u-1", "ann@example.com")
+
+
+# -------------------------------------------------------------------- renewals
+
+
+def finished(client, identifier: str) -> dict:
+    for _ in range(200):
+        body = client.get(f"/v1/renewals/{identifier}", headers=token()).json()
+        if body["state"] != "running":
+            return body
+        time.sleep(0.02)
+    raise AssertionError(body)
+
+
+def test_a_renewal_run(client, app, fake):
+    issue(app, "digicert", IssueRequest("a.example"))
+    headers = {**token(sub="u-1", preferred_username="ann"), "Idempotency-Key": "k1"}
+    order = {"names": ["A.example"], "force": True}
+    answer = client.post("/v1/renewals", headers=headers, json=order)
+    assert answer.status_code == 202
+    done = finished(client, answer.json()["id"])
+    assert (done["state"], done["counts"]) == ("finished", {"renewed": 1})
+    assert (done["source"], done["user_name"]) == ("api", "ann")
+    again = client.post("/v1/renewals", headers=headers, json=order)
+    assert again.json() == done
+    assert len(fake.submissions) == 2
+    other = client.post("/v1/renewals", headers=headers, json={})
+    assert other.status_code == 409
+    somebody = {**token(sub="u-2"), "Idempotency-Key": "k1"}
+    theirs = client.post("/v1/renewals", headers=somebody, json={"dry_run": True}).json()
+    assert theirs["id"] != done["id"]
+    finished(client, theirs["id"])
+    found = client.get("/v1/renewals?name=a.example&limit=1", headers=token()).json()["items"]
+    assert [item["id"] for item in found] == [done["id"]]
+    [managed] = client.get("/v1/managed", headers=token()).json()["items"]
+    assert managed["name"] == "a.example"
+    assert managed["renew_from"] < managed["not_after"]
+
+
+def test_renewals_need_the_write_scope(client):
+    reader = token("certmesh.read")
+    assert client.post("/v1/renewals", headers=reader, json={}).status_code == 403
+    assert client.get("/v1/renewals", headers=reader).status_code == 200
+
+
+@pytest.mark.parametrize(
+    "body", [{"force": True}, {"providers": ["venafi"]}, {"providers": ["x"]}, {"names": [""]}]
+)
+def test_renewals_that_make_no_sense(client, body):
+    assert client.post("/v1/renewals", headers=token(), json=body).status_code == 422
+
+
+@pytest.mark.parametrize("identifier", ["x", "a" * 32, "..%2Flease%2Frenew"])
+def test_unknown_renewals(client, identifier):
+    assert client.get(f"/v1/renewals/{identifier}", headers=token()).status_code == 404
 
 
 # ---------------------------------------------------------------- housekeeping

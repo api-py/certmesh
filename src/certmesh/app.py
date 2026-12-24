@@ -42,7 +42,7 @@ from certmesh.transport import (
     static_credentials,
     verify_option,
 )
-from certmesh.vault import kv_read, make_vault_send
+from certmesh.vault import kv_read, make_vault_send, server_facts
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,10 +63,10 @@ class App:
         """What :mod:`certmesh.issuance` needs."""
         return Desk(self.store(), self.runtime, self.settings.issuance)
 
-    def deliver(self, name: str, bundle: Bundle) -> dict[str, str]:
+    def deliver(self, provider: str, name: str, bundle: Bundle) -> dict[str, str]:
         """Write a bundle to every configured destination."""
         policy = self.settings.output.success_policy
-        return deliver(self.destinations(), policy, name, bundle)
+        return deliver(self.destinations(), policy, provider, name, bundle)
 
 
 def open_app(
@@ -97,9 +97,29 @@ def open_app(
         return make_aws_call(service, region, config.http, upstream(f"aws-{service}"))
 
     aws_call = _memoise(lock, aws)
+    vault_role: dict[str, str] = {}
     vault = _once(
         lock,
-        lambda: make_vault_send(config.vault, config.http, secret, upstream, region),
+        lambda: make_vault_send(
+            config.vault,
+            config.http,
+            secret,
+            upstream,
+            region,
+            signed_in=lambda role: vault_role.update(vault_role=role),
+        ),
+    )
+    vault_server = _once(
+        lock,
+        lambda: server_facts(
+            config.vault,
+            config.http,
+            make_upstream(
+                "vault-health",
+                config.resilience.model_copy(update={"max_attempts": 1}),
+                clock,
+            ),
+        ),
     )
 
     def store() -> Store:
@@ -113,7 +133,9 @@ def open_app(
     def destination(kind: Backend) -> Destination:
         output = config.output
         if kind == "vault":
-            return vault_destination(vault(), config.vault, output.vault_path)
+            return vault_destination(
+                vault(), config.vault, output, lambda: {**vault_role, **vault_server()}
+            )
         if kind == "secrets_manager":
             return secrets_manager_destination(
                 aws_call("secretsmanager"), output.secrets_manager_prefix

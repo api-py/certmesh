@@ -184,6 +184,50 @@ def test_chart_names_and_job_policy(tmp_path):
     assert final == {int(code) for code in Exit if code not in {0, 6, 8, 130, 143}}
 
 
+def jobs(documents) -> dict[str, dict]:
+    return {
+        item["metadata"]["name"]: item["spec"] for item in documents if item["kind"] == "CronJob"
+    }
+
+
+def test_chart_gives_chosen_providers_a_job_of_their_own(tmp_path):
+    enabled = {"config": {"providers": {"enabled": ["venafi", "vault-pki", "acm"]}}}
+    own = {
+        "schedule": "5 1 * * *",
+        "activeDeadlineSeconds": 7200,
+        "runDeadlineSeconds": 6900,
+        "beforeExpiryDays": 20,
+        "suspend": True,
+        "env": [{"name": "A", "value": "b"}],
+    }
+    found = jobs(render(tmp_path, enabled, {"renew": {"providers": {"venafi": own}}}))
+    assert set(found) == {"r-certmesh-renew-venafi", "r-certmesh-renew"}
+
+    def container(name: str) -> dict:
+        return found[name]["jobTemplate"]["spec"]["template"]["spec"]["containers"][0]
+
+    venafi = container("r-certmesh-renew-venafi")
+    assert venafi["args"] == ["renew", "--provider", "venafi"]
+    environment = {item["name"]: item["value"] for item in venafi["env"]} | {}
+    settings = load_settings(None, {k: v for k, v in environment.items() if "RENEWAL" in k})
+    assert settings.renewal.run_deadline_seconds == 6900
+    assert settings.renewal.before_expiry_days == 20
+    assert found["r-certmesh-renew-venafi"]["suspend"] is True
+    shared = container("r-certmesh-renew")
+    assert shared["args"] == ["renew", "--provider", "vault-pki", "--provider", "acm"]
+    assert found["r-certmesh-renew"]["suspend"] is False
+
+
+def test_chart_leaves_no_provider_out_and_no_job_empty(tmp_path):
+    one = {"config": {"providers": {"enabled": ["acm-pca"]}}}
+    own = {"renew": {"providers": {"acm-pca": {}}}}
+    assert list(jobs(render(tmp_path, one, own))) == ["r-certmesh-renew-acm-pca"]
+    assert "config.providers.enabled" in render(tmp_path, own, fails=True)
+    late = {"renew": {"providers": {"acm-pca": {"runDeadlineSeconds": 9999}}}}
+    assert "above its run deadline" in render(tmp_path, one, late, fails=True)
+    assert render(tmp_path, {"renew": {"providers": {"digicrt": {}}}}, fails=True)
+
+
 def test_versions_agree():
     chart = yaml.safe_load((CHART / "Chart.yaml").read_text())
     project = (ROOT / "pyproject.toml").read_text()

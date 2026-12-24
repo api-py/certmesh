@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import logging
+import math
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, fields, replace
 from datetime import UTC, datetime, timedelta
 from itertools import zip_longest
-from typing import Literal
+from typing import Any
+from uuid import uuid4
 
+from certmesh import acm_exports, audit, history
 from certmesh.app import App
 from certmesh.config import RenewalSection
 from certmesh.errors import CertmeshError, ConfigurationError, ConflictError, StillPendingError
@@ -27,6 +30,7 @@ from certmesh.issuance import (
     prepare,
 )
 from certmesh.models import CertificateQuery, IssueRequest, Provider
+from certmesh.report import Outcome, Report, ReportItem
 from certmesh.resilience import time_limit
 from certmesh.state import LEASE_KEY, Store, lease
 
@@ -35,7 +39,6 @@ logger = logging.getLogger(__name__)
 INVENTORY = "inventory"
 LONGEST_WINDOW = 2 / 3
 DISCOVERY_SHARE = 0.25
-Outcome = Literal["renewed", "due", "valid", "pending", "deferred", "failed"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,36 +55,6 @@ class Managed:
     not_after: datetime
     failed_at: datetime | None = None
     failure: str = ""
-
-
-@dataclass(frozen=True, slots=True)
-class ReportItem:
-    """What happened to one certificate."""
-
-    name: str
-    provider: str
-    outcome: Outcome
-    not_after: datetime | None = None
-    message: str = ""
-
-
-@dataclass(frozen=True, slots=True)
-class Report:
-    """The result of a run."""
-
-    started_at: datetime
-    finished_at: datetime
-    items: tuple[ReportItem, ...]
-    providers: tuple[str, ...] = ()
-
-    def count(self, outcome: Outcome) -> int:
-        """Number of certificates with this outcome."""
-        return sum(item.outcome == outcome for item in self.items)
-
-    @property
-    def successful(self) -> bool:
-        """False while any certificate has a problem, also one that waits for its next attempt."""
-        return not self.count("failed") and not self.count("deferred")
 
 
 def inventory(store: Store) -> list[Managed]:
@@ -159,6 +132,11 @@ def is_due(settings: RenewalSection, item: Managed, now: datetime) -> bool:
     return item.not_after - now <= _window(settings, item)
 
 
+def due_from(settings: RenewalSection, item: Managed) -> datetime:
+    """When the renewal of a certificate begins."""
+    return item.not_after - _window(settings, item)
+
+
 def _window(settings: RenewalSection, item: Managed) -> timedelta:
     """The last part of the lifetime, in which a certificate is renewed."""
     lifetime = item.not_after - item.not_before
@@ -191,19 +169,109 @@ def renew(
     only: Iterable[str] = (),
     providers: Iterable[str] = (),
     force: bool = False,
+    run: str = "",
 ) -> Report:
     """Renew everything that is due.
 
     Open requests come first. Neither a failure nor a slow order stops the others.
     ``only`` limits the run to these names, ``providers`` to these authorities, and
-    ``force`` ignores the dates. Runs for different providers may overlap.
+    ``force`` ignores the dates. Runs for different providers may overlap. A ``run``
+    identifier continues a run that is already in the history.
     """
-    store = app.store()
-    started = app.runtime.now()
     chosen = Selection(frozenset(map(safe_name, only)), frozenset(providers), force)
-    limited_to = tuple(sorted(chosen.providers))
-    for name in limited_to:
+    for name in sorted(chosen.providers):
         app.provider(name)  # refuses one that is not enabled
+    store = app.store()
+    entry = new_run(app, chosen, run or uuid4().hex, dry_run=dry_run)
+    recorded = bool(run) or not dry_run
+    ended: history.Run = replace(entry, state="interrupted", message="stopped")
+    with audit.acting(audit.in_run(entry.id)):
+        audit.record("renewal_started", **_described(entry))
+        try:
+            report = replace(_renew(app, store, chosen, dry_run=dry_run), run=entry.id)
+            ended = history.with_report(entry, report)
+            _tell_items(report)
+            return report
+        except Exception as exc:
+            ended = replace(entry, state="failed", message=explain(exc))
+            raise
+        finally:
+            if ended.state != "finished":
+                ended = replace(ended, finished_at=app.runtime.now().isoformat())
+            _tell(ended)
+            if recorded:
+                history.close(store, ended, app.settings.renewal.history_runs)
+
+
+def new_run(app: App, chosen: Selection, identifier: str, *, dry_run: bool) -> history.Run:
+    """The first entry of a run in the history, on behalf of the current actor."""
+    actor, now = audit.current(), app.runtime.now()
+    return history.Run(
+        id=identifier,
+        state="running",
+        source=actor.source,
+        user=actor.user,
+        user_name=actor.user_name,
+        started_at=now.isoformat(),
+        ends_by=(now + timedelta(seconds=_longest(app))).isoformat(),
+        providers=tuple(sorted(chosen.providers)),
+        names=tuple(sorted(chosen.names)),
+        force=chosen.force,
+        dry_run=dry_run,
+    )
+
+
+def _described(entry: history.Run) -> dict[str, Any]:
+    return {
+        "providers": list(entry.providers),
+        "certificates": list(entry.names),
+        "force": entry.force,
+        "dry_run": entry.dry_run,
+    }
+
+
+def _tell_items(report: Report) -> None:
+    """One audit event for every certificate that was not simply valid."""
+    for item in report.items:
+        if item.outcome != "valid":
+            audit.record(
+                "renewal",
+                failed=item.outcome == "failed",
+                provider=item.provider,
+                certificate=item.name,
+                outcome=item.outcome,
+                not_after=item.not_after.isoformat() if item.not_after else "",
+                reason=item.message,
+            )
+
+
+def _tell(ended: history.Run) -> None:
+    """One audit event for the end of the run."""
+    audit.record(
+        "renewal_finished",
+        failed=ended.state != "finished" or bool(ended.counts.get("failed")),
+        state=ended.state,
+        counts=dict(ended.counts),
+        reason=ended.message,
+        **_described(ended),
+    )
+
+
+def _longest(app: App) -> float:
+    """Seconds after which a run is certainly over.
+
+    The last step may start right before the deadline. The lease outlives it as well.
+    """
+    last_step = 2 * max(
+        app.settings.resilience.operation_deadline_seconds,
+        app.settings.venafi.operation_deadline_seconds,
+    )
+    return app.settings.renewal.run_deadline_seconds + last_step
+
+
+def _renew(app: App, store: Store, chosen: Selection, *, dry_run: bool) -> Report:
+    started = app.runtime.now()
+    limited_to = tuple(sorted(chosen.providers))
     if dry_run:
         items = tuple(_plan(app, store, chosen, started))
         return Report(started, app.runtime.now(), items, limited_to)
@@ -211,12 +279,7 @@ def renew(
         destination.check()
     settings = app.settings.renewal
     deadline = app.runtime.monotonic() + settings.run_deadline_seconds
-    # The last step may start right before the deadline. The lease outlives it as well.
-    last_step = 2 * max(
-        app.settings.resilience.operation_deadline_seconds,
-        app.settings.venafi.operation_deadline_seconds,
-    )
-    with _leases(app, store, chosen, settings.run_deadline_seconds + last_step):
+    with _leases(app, store, chosen, _longest(app)):
         items = tuple(_run(app, store, chosen, started, deadline))
         try:
             _forget_old_requests(app, store, started)
@@ -289,6 +352,7 @@ def _run(
             reports[look] = _look(app, store, look, halfway)
     _wait(app, store, reports, deadline)
     yield from (_judge(app, job.item, report) for job, report in reports.items())
+    yield from _exports(app, store, chosen, items, dry_run=False, deadline=deadline)
 
 
 def _start(app: App, store: Store, job: Job, item: Managed, deadline: float) -> ReportItem:
@@ -373,6 +437,33 @@ def _plan(app: App, store: Store, chosen: Selection, now: datetime) -> Iterator[
         yield ReportItem(request.name, request.provider, "pending", message=request.stage)
     open_names = {request.name for request in waiting}
     yield from (planned for planned, _ in _candidates(app, items, chosen, now, open_names))
+    yield from _exports(app, store, chosen, items, dry_run=True, deadline=math.inf)
+
+
+def _exports(
+    app: App,
+    store: Store,
+    chosen: Selection,
+    items: list[Managed],
+    *,
+    dry_run: bool,
+    deadline: float,
+) -> Iterator[ReportItem]:
+    """The certificates that AWS renews and certmesh only passes on."""
+    if not acm_exports.is_active(app) or not chosen.asks("acm"):
+        return
+    try:
+        found, problems = acm_exports.selected(app)
+    except CertmeshError as exc:
+        logger.exception("listing failed", extra={"provider": "acm"})
+        yield ReportItem("*", "acm", "failed", message=explain(exc))
+        return
+    yield from (item for item in problems if chosen.wants(item.name, "acm"))
+    wanted = [item for item in found if chosen.wants(safe_name(item.common_name), "acm")]
+    taken = frozenset(item.name for item in items)
+    yield from acm_exports.export_changed(
+        app, store, wanted, taken, force=chosen.force, dry_run=dry_run, deadline=deadline
+    )
 
 
 def _candidates(
@@ -385,6 +476,10 @@ def _candidates(
     settings = app.settings.renewal
     managed = {item.name: item for item in items}
     reachable = {item.name for item in items if chosen.asks(item.provider)}
+    if acm_exports.is_active(app) and chosen.asks("acm"):
+        reachable |= {safe_name(entry) for entry in app.settings.acm.export if entry != "*"}
+        # With everything selected, only the listing knows the names.
+        reachable |= chosen.names if "*" in app.settings.acm.export else set()
     missing = chosen.names - reachable - open_names
     if missing and settings.scope == "managed":
         raise ConfigurationError(f"not in the inventory: {', '.join(sorted(missing))}")

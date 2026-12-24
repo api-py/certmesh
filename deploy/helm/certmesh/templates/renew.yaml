@@ -1,37 +1,24 @@
 {{- if .Values.renew.enabled }}
-{{- $deadline := dig "renewal" "run_deadline_seconds" 3300 .Values.config | int }}
-{{- if le (int .Values.renew.activeDeadlineSeconds) $deadline }}
-{{- fail (printf "renew.activeDeadlineSeconds must be above config.renewal.run_deadline_seconds (%d)" $deadline) }}
+{{- $common := omit .Values.renew "enabled" "providers" }}
+{{- $enabled := dig "providers" "enabled" list .Values.config }}
+{{- $own := .Values.renew.providers }}
+{{- range $name := keys $own }}
+{{- if not (has $name $enabled) }}
+{{- fail (printf "renew.providers.%s needs %s in config.providers.enabled" $name $name) }}
 {{- end }}
-{{- with .Values.renew }}
-apiVersion: batch/v1
-kind: CronJob
-metadata:
-  name: {{ include "certmesh.renewName" $ }}
-  labels:
-    {{- include "certmesh.labels" $ | nindent 4 }}
-    app.kubernetes.io/component: renew
-spec:
-  schedule: {{ .schedule | quote }}
-  timeZone: {{ .timeZone | quote }}
-  suspend: {{ .suspend }}
-  concurrencyPolicy: Forbid
-  startingDeadlineSeconds: 3600
-  successfulJobsHistoryLimit: {{ .successfulJobsHistoryLimit }}
-  failedJobsHistoryLimit: {{ .failedJobsHistoryLimit }}
-  jobTemplate:
-    spec:
-      backoffLimit: {{ .backoffLimit }}
-      # A final failure stays visible. Only a stopped pod or "try again later" is repeated.
-      podFailurePolicy:
-        rules:
-          - action: FailJob
-            onExitCodes:
-              containerName: certmesh
-              operator: In
-              values: [1, 2, 3, 4, 5, 7, 70]
-      activeDeadlineSeconds: {{ .activeDeadlineSeconds }}
-      template:
-        {{- include "certmesh.pod" (dict "root" $ "component" "renew" "args" (list "renew") "resources" .resources "restartPolicy" "Never" "gracePeriod" 60) | nindent 8 }}
+{{- end }}
+{{- $rest := list }}
+{{- range $name := $enabled }}
+{{- if hasKey $own $name }}
+{{- $job := mergeOverwrite (deepCopy $common) (index $own $name) }}
+{{ include "certmesh.renewJob" (dict "root" $ "job" $job "name" $name "providers" (list $name)) }}
+{{- else }}
+{{- $rest = append $rest $name }}
+{{- end }}
+{{- end }}
+{{- if not $own }}
+{{ include "certmesh.renewJob" (dict "root" $ "job" $common "name" "" "providers" list) }}
+{{- else if $rest }}
+{{ include "certmesh.renewJob" (dict "root" $ "job" $common "name" "" "providers" $rest) }}
 {{- end }}
 {{- end }}

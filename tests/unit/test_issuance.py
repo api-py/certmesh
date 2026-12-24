@@ -113,7 +113,7 @@ def test_a_failed_delivery_can_be_repeated(tmp_path, clock, fake):
     app = app_for(tmp_path, clock, provider=fake.provider())
     destination = app.destinations()[0]
 
-    def fail(_name, _bundle):
+    def fail(_provider, _name, _bundle):
         raise DeliveryError("disk full")
 
     broken = replace(app, destinations=lambda: (replace(destination, write=fail),))

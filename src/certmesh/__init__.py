@@ -19,7 +19,8 @@ if TYPE_CHECKING:
     from certmesh.config import Settings, load_settings
     from certmesh.errors import CertmeshError
     from certmesh.models import Bundle, Certificate, CertificateQuery, IssueRequest
-    from certmesh.renewal import Report, inventory, issue, renew
+    from certmesh.renewal import inventory, issue, renew
+    from certmesh.report import Report
 
 try:
     __version__ = version("certmesh")
@@ -53,7 +54,7 @@ _HOME = {
     "Certificate": "models",
     "CertificateQuery": "models",
     "IssueRequest": "models",
-    "Report": "renewal",
+    "Report": "report",
     "inventory": "renewal",
     "issue": "renewal",
     "renew": "renewal",

@@ -212,7 +212,7 @@ def test_acm_commands(run, tmp_path, clock, authority, monkeypatch):
     from certmesh.providers.acm import AcmOperations
 
     key = generate_key("ec-p256")
-    app = app_for(tmp_path, clock, {"CM_ACM_EXPORT_PASSPHRASE": "p"})
+    app = app_for(tmp_path, clock)
     csr = build_csr(key, "a.example", (), app.settings.issuance.subject)
     bundle = bundle_for_csr(authority.bundle(csr), csr, key_to_pem(key))
     seen = []
@@ -220,7 +220,7 @@ def test_acm_commands(run, tmp_path, clock, authority, monkeypatch):
         request=lambda wanted, exportable: f"arn:{wanted.common_name}:{exportable}",
         records=lambda _id: [{"name": "_x", "type": "CNAME", "value": "y"}],
         publish=lambda _id: 1,
-        export=lambda _id, _passphrase: bundle,
+        export=lambda _id: bundle,
         renew=seen.append,
         delete=seen.append,
     )
@@ -231,9 +231,28 @@ def test_acm_commands(run, tmp_path, clock, authority, monkeypatch):
     run("acm", "renew", "x")
     run("acm", "delete", "x", "--yes")
     assert seen == ["x", "x"]
-    bare = app_for(tmp_path, clock)
-    monkeypatch.setattr(cli, "open_app", lambda _s: replace(bare, acm=lambda: operations))
-    assert run("acm", "export", "x")[0] == 3
+
+
+def test_history(run, clock):
+    run("issue", "digicert", "--cn", "a.example")
+    clock.seconds += 61 * 86_400
+    assert run("renew")[0] == 0
+    status, out, _ = run("history")
+    assert (status, "1 renewed" in out, " cli " in out) == (0, True, True)
+    assert "renewed" in run("history", "--name", "A.example")[1]
+    [recorded] = json.loads(run("--json", "history", "--provider", "digicert")[1])
+    assert recorded["name"] == "a.example"
+    [whole] = json.loads(run("--json", "history")[1])
+    assert whole["counts"] == {"renewed": 1}
+
+
+def test_changes_leave_an_audit_trail_at_every_log_level(run, monkeypatch):
+    monkeypatch.setenv("CM_LOGGING_LEVEL", "ERROR")
+    monkeypatch.setenv("CM_LOGGING_FORMAT", "json")
+    errors = run("forget", "a.example")[2]
+    [line] = [json.loads(text) for text in errors.splitlines() if text.startswith("{")]
+    assert (line["event"], line["source"]) == ("certificate_forgotten", "cli")
+    assert line["user"]
 
 
 def test_installed_program_reports_usage_without_a_traceback():
