@@ -146,7 +146,8 @@ def test_keys_survive_an_outage_of_the_identity_provider(client, identity, clock
     clock.seconds += 1000
     assert client.get("/v1/providers", headers=token()).status_code == 200
     clock.seconds += 4000
-    assert client.get("/v1/providers", headers=token()).status_code == 401
+    answer = client.get("/v1/providers", headers=token())
+    assert (answer.status_code, "retry-after" in answer.headers) == (503, True)
 
 
 def test_a_slow_identity_provider_does_not_block_known_callers(app, clock):
@@ -407,3 +408,52 @@ def test_request_identifiers(client):
         len(client.get("/healthz", headers={"X-Request-ID": "bad id"}).headers["x-request-id"])
         == 32
     )
+
+
+def test_waiting_callers_leave_room_for_the_others(app, identity, parts):
+    """A hanging authority once took every thread, the readiness probe included."""
+    limited = app.settings.api.model_copy(update={"direct_requests": 1})
+    settings = app.settings.model_copy(update={"api": limited})
+    started, release = threading.Event(), threading.Event()
+
+    def hang(_id):
+        started.set()
+        assert release.wait(10)
+        return CERTIFICATE
+
+    parts["describe"] = hang
+    client = TestClient(create_api(replace(app, settings=settings)))
+    address = "/v1/providers/digicert/certificates/7"
+    first = threading.Thread(target=client.get, args=(address,), kwargs={"headers": token()})
+    first.start()
+    try:
+        assert started.wait(10)
+        second = client.get(address, headers=token())
+        assert (second.status_code, "retry-after" in second.headers) == (503, True)
+        assert client.get("/readyz").status_code == 200
+    finally:
+        release.set()
+        first.join()
+
+
+def test_an_unreachable_identity_provider_is_no_refusal(app):
+    """A client gives up its request after a refusal, so 401 must mean the token."""
+    with responses.RequestsMock() as mock:
+        mock.get(f"{ISSUER}/.well-known/openid-configuration", status=503)
+        client = TestClient(create_api(app), raise_server_exceptions=False)
+        assert client.get("/v1/providers", headers=token()).status_code == 503
+
+
+def test_invented_methods_create_no_metrics(app, identity):
+    registry = CollectorRegistry()
+    client = TestClient(create_api(app, registry))
+    for number in range(5):
+        client.request(f"EVIL{number}", "/healthz")
+    text = generate_latest(registry).decode()
+    assert ("EVIL" in text, 'method="other"' in text) == (False, True)
+
+
+def test_a_provider_that_is_not_enabled(client, app):
+    body = {"provider": "venafi", "csr": csr_for(app)}
+    answer = client.post("/v1/requests", headers=token(), json=body)
+    assert (answer.status_code, "not enabled" in answer.json()["title"]) == (422, True)
