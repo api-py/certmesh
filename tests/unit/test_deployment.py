@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
-import runpy
 import shutil
 import subprocess
 from pathlib import Path
@@ -59,9 +59,11 @@ def test_python_example(tmp_path, clock, authority, monkeypatch):
     """The program from the README issues, does nothing, then renews."""
     fake = FakeProvider(authority, now=clock.runtime().now)
     app = app_for(tmp_path, clock, provider=fake.provider())
-    example = runpy.run_path(str(ROOT / "examples/renew_in_python.py"))
-    main = example["main"]
-    monkeypatch.setitem(main.__globals__, "open_app", lambda _settings: app)
+    spec = importlib.util.spec_from_file_location("example", ROOT / "examples/renew_in_python.py")
+    example = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(example)
+    monkeypatch.setattr(example, "open_app", lambda _settings: app)
+    main = example.main
     monkeypatch.setattr("signal.signal", lambda *_args: None)
     assert main(["a.example"]) == 0
     assert main(["a.example"]) == 0
