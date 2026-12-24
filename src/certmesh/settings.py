@@ -10,6 +10,7 @@ Precedence (lowest -> highest):
 
 from __future__ import annotations
 
+import importlib.resources
 import logging
 import os
 from copy import deepcopy
@@ -18,157 +19,54 @@ from typing import Any
 
 import yaml
 
+from certmesh import JsonDict
 from certmesh.exceptions import ConfigurationError
 
 logger = logging.getLogger(__name__)
 
-JsonDict = dict[str, Any]
-
 # =============================================================================
-# Built-in defaults
+# Built-in defaults (loaded from config/config.yaml)
 # =============================================================================
 
-_DEFAULTS: JsonDict = {
-    "vault": {
-        "url": "",
-        "auth_method": "approle",
-        "tls_verify": True,
-        "timeout_seconds": 30,
-        "approle": {
-            "role_id_env": "CM_VAULT_ROLE_ID",
-            "secret_id_env": "CM_VAULT_SECRET_ID",
-        },
-        "ldap": {
-            "username_env": "CM_VAULT_LDAP_USERNAME",
-            "password_env": "CM_VAULT_LDAP_PASSWORD",
-            "mount_point": "ldap",
-        },
-        "aws_iam": {
-            "role": "",
-            "mount_point": "aws",
-            "region": None,
-            "header_value": None,
-        },
-        "pki": {
-            "mount_point": "pki",
-            "role_name": "",
-            "ttl": "8760h",
-            "max_ttl": "",
-        },
-        "paths": {
-            "digicert_api_key": "secret/certmesh/digicert/api_key",
-            "venafi_credentials": "secret/certmesh/venafi/credentials",
-        },
-    },
-    "digicert": {
-        "base_url": "https://www.digicert.com/services/v2",
-        "timeout_seconds": 30,
-        "output": {
-            "destination": "filesystem",
-            "base_path": "/etc/certmesh/tls/digicert",
-            "cert_filename": "{order_id}_cert.pem",
-            "key_filename": "{order_id}_key.pem",
-            "chain_filename": "{order_id}_chain.pem",
-            "vault_path_template": "secret/certmesh/tls/digicert/{order_id}",
-        },
-        "certificate": {
-            "key_size": 4096,
-            "product_name_id": "ssl_plus",
-            "validity_years": 1,
-            "signature_hash": "sha256",
-            "organization_id": None,
-            "subject": {
-                "country": "US",
-                "state": "",
-                "locality": "",
-                "organisation": "",
-                "organisational_unit": "",
-            },
-        },
-        "polling": {
-            "interval_seconds": 15,
-            "max_wait_seconds": 1800,
-        },
-        "retry": {
-            "max_attempts": 5,
-            "wait_min_seconds": 2,
-            "wait_max_seconds": 60,
-            "wait_multiplier": 1.5,
-        },
-        "circuit_breaker": {
-            "failure_threshold": 5,
-            "recovery_timeout_seconds": 120,
-        },
-    },
-    "venafi": {
-        "base_url": "",
-        "auth_method": "oauth",
-        "oauth_client_id": "certapi",
-        "oauth_scope": "certificate:manage",
-        "tls_verify": True,
-        "timeout_seconds": 30,
-        "output": {
-            "destination": "filesystem",
-            "base_path": "/etc/certmesh/tls/venafi",
-            "cert_filename": "{guid}_cert.pem",
-            "key_filename": "{guid}_key.pem",
-            "chain_filename": "{guid}_chain.pem",
-            "vault_path_template": "secret/certmesh/tls/venafi/{guid}",
-        },
-        "certificate": {
-            "key_size": 4096,
-            "pkcs12_export_passphrase_env": "CM_VENAFI_PKCS12_PASSPHRASE",
-        },
-        "approval": {
-            "reason": "Automated renewal approved by certmesh",
-        },
-        "polling": {
-            "interval_seconds": 15,
-            "max_wait_seconds": 1800,
-        },
-        "retry": {
-            "max_attempts": 5,
-            "wait_min_seconds": 2,
-            "wait_max_seconds": 60,
-            "wait_multiplier": 1.5,
-        },
-        "circuit_breaker": {
-            "failure_threshold": 5,
-            "recovery_timeout_seconds": 120,
-        },
-    },
-    "acm": {
-        "region": "",
-        "timeout_seconds": 30,
-        "output": {
-            "destination": "filesystem",
-            "base_path": "/etc/certmesh/tls/acm",
-            "cert_filename": "{cert_arn_short}_cert.pem",
-            "key_filename": "{cert_arn_short}_key.pem",
-            "chain_filename": "{cert_arn_short}_chain.pem",
-        },
-        "certificate": {
-            "key_algorithm": "RSA_2048",
-            "validation_method": "DNS",
-            "idempotency_token": "",
-        },
-        "private_ca": {
-            "ca_arn": "",
-            "signing_algorithm": "SHA256WITHRSA",
-            "validity_days": 365,
-            "template_arn": "",
-        },
-        "polling": {
-            "interval_seconds": 10,
-            "max_wait_seconds": 600,
-        },
-    },
-    "logging": {
-        "level": "INFO",
-        "format": ("%(asctime)s [%(levelname)s] %(name)s - %(funcName)s:%(lineno)d - %(message)s"),
-        "datefmt": "%Y-%m-%dT%H:%M:%S",
-    },
-}
+
+def _load_bundled_defaults() -> JsonDict:
+    """Load canonical defaults from the bundled ``config/config.yaml``.
+
+    Resolution order:
+    1. ``importlib.resources`` — works for installed packages where the
+       YAML file is included via ``pyproject.toml`` package data.
+    2. Relative path from this source file — works during development
+       when running directly from the repository checkout.
+
+    Returns an empty dict when the file cannot be located.
+    """
+    # 1. Try importlib.resources (installed package)
+    try:
+        cfg_resources = importlib.resources.files("certmesh") / "config" / "config.yaml"
+        yaml_text = cfg_resources.read_text(encoding="utf-8")
+        data: JsonDict = yaml.safe_load(yaml_text) or {}
+        if isinstance(data, dict):
+            return data
+    except (FileNotFoundError, ModuleNotFoundError, TypeError) as exc:
+        logger.debug(
+            "Failed to load bundled defaults via importlib.resources; "
+            "falling back to development path lookup: %s",
+            exc,
+        )
+
+    # 2. Fallback: relative path for development
+    dev_path = Path(__file__).resolve().parents[2] / "config" / "config.yaml"
+    if dev_path.exists():
+        try:
+            with dev_path.open(encoding="utf-8") as fh:
+                data = yaml.safe_load(fh) or {}
+            if isinstance(data, dict):
+                return data
+        except (yaml.YAMLError, OSError) as exc:
+            logger.warning("Failed to load bundled defaults from '%s': %s", dev_path, exc)
+
+    logger.warning("Bundled config/config.yaml not found; using empty defaults.")
+    return {}
 
 
 # =============================================================================
@@ -178,7 +76,7 @@ _DEFAULTS: JsonDict = {
 
 def build_config(config_file: str | Path | None = None) -> JsonDict:
     """Build the complete application configuration."""
-    cfg = deepcopy(_DEFAULTS)
+    cfg = _load_bundled_defaults()
 
     if config_file is not None:
         path = Path(config_file).resolve()
@@ -224,138 +122,109 @@ def configure_logging(logging_cfg: JsonDict) -> None:
 # Environment variable -> config path mappings
 # =============================================================================
 
+# Each entry is (config_path, env_var, converter).
+# ``str`` entries use the raw env value; ``"bool"`` / ``"int"`` apply
+# ``safe_bool`` / ``safe_int`` with ``default=None`` so that unset vars
+# produce ``None`` and are skipped by ``_sset``.
+_ENV_MAPPINGS: list[tuple[list[str], str, str]] = [
+    # --- Vault ---
+    (["vault", "url"], "CM_VAULT_URL", "str"),
+    (["vault", "auth_method"], "CM_VAULT_AUTH_METHOD", "str"),
+    (["vault", "tls_verify"], "CM_VAULT_TLS_VERIFY", "bool"),
+    (["vault", "timeout_seconds"], "CM_VAULT_TIMEOUT", "int"),
+    (["vault", "ldap", "mount_point"], "CM_VAULT_LDAP_MOUNT_POINT", "str"),
+    (["vault", "aws_iam", "role"], "CM_VAULT_AWS_ROLE", "str"),
+    (["vault", "aws_iam", "mount_point"], "CM_VAULT_AWS_MOUNT_POINT", "str"),
+    (["vault", "aws_iam", "region"], "CM_VAULT_AWS_REGION", "str"),
+    (["vault", "aws_iam", "header_value"], "CM_VAULT_AWS_HEADER_VALUE", "str"),
+    (["vault", "kv_version"], "CM_VAULT_KV_VERSION", "int"),
+    (["vault", "pki", "mount_point"], "CM_VAULT_PKI_MOUNT", "str"),
+    (["vault", "pki", "role_name"], "CM_VAULT_PKI_ROLE", "str"),
+    (["vault", "pki", "ttl"], "CM_VAULT_PKI_TTL", "str"),
+    (["vault", "paths", "digicert_api_key"], "CM_VAULT_PATH_DIGICERT", "str"),
+    (["vault", "paths", "venafi_credentials"], "CM_VAULT_PATH_VENAFI", "str"),
+    # --- DigiCert ---
+    (["digicert", "base_url"], "CM_DIGICERT_BASE_URL", "str"),
+    (["digicert", "timeout_seconds"], "CM_DIGICERT_TIMEOUT", "int"),
+    (["digicert", "tls_verify"], "CM_DIGICERT_TLS_VERIFY", "bool"),
+    (["digicert", "ca_bundle"], "CM_DIGICERT_CA_BUNDLE", "str"),
+    (["digicert", "connection_pool", "pool_connections"], "CM_DIGICERT_POOL_CONNECTIONS", "int"),
+    (["digicert", "connection_pool", "pool_maxsize"], "CM_DIGICERT_POOL_MAXSIZE", "int"),
+    (["digicert", "output", "destination"], "CM_DIGICERT_OUTPUT_DEST", "str"),
+    (["digicert", "output", "base_path"], "CM_DIGICERT_OUTPUT_PATH", "str"),
+    (["digicert", "output", "vault_path_template"], "CM_DIGICERT_VAULT_PATH", "str"),
+    (["digicert", "output", "sm_secret_name_template"], "CM_DIGICERT_SM_SECRET_NAME", "str"),
+    (["digicert", "output", "sm_region"], "CM_DIGICERT_SM_REGION", "str"),
+    (["digicert", "certificate", "key_size"], "CM_DIGICERT_KEY_SIZE", "int"),
+    (["digicert", "certificate", "product_name_id"], "CM_DIGICERT_PRODUCT", "str"),
+    (["digicert", "certificate", "validity_years"], "CM_DIGICERT_VALIDITY_YEARS", "int"),
+    (["digicert", "certificate", "organization_id"], "CM_DIGICERT_ORG_ID", "str"),
+    (["digicert", "certificate", "subject", "organisation"], "CM_DIGICERT_SUBJECT_ORG", "str"),
+    (
+        ["digicert", "certificate", "subject", "organisational_unit"],
+        "CM_DIGICERT_SUBJECT_OU",
+        "str",
+    ),
+    (["digicert", "certificate", "subject", "country"], "CM_DIGICERT_SUBJECT_COUNTRY", "str"),
+    (["digicert", "certificate", "subject", "state"], "CM_DIGICERT_SUBJECT_STATE", "str"),
+    (["digicert", "certificate", "subject", "locality"], "CM_DIGICERT_SUBJECT_LOCALITY", "str"),
+    (["digicert", "polling", "interval_seconds"], "CM_DIGICERT_POLL_INTERVAL", "int"),
+    (["digicert", "polling", "max_wait_seconds"], "CM_DIGICERT_POLL_MAX_WAIT", "int"),
+    (["digicert", "retry", "max_attempts"], "CM_DIGICERT_RETRY_ATTEMPTS", "int"),
+    # --- Venafi ---
+    (["venafi", "base_url"], "CM_VENAFI_BASE_URL", "str"),
+    (["venafi", "auth_method"], "CM_VENAFI_AUTH_METHOD", "str"),
+    (["venafi", "oauth_client_id"], "CM_VENAFI_OAUTH_CLIENT_ID", "str"),
+    (["venafi", "oauth_scope"], "CM_VENAFI_OAUTH_SCOPE", "str"),
+    (["venafi", "tls_verify"], "CM_VENAFI_TLS_VERIFY", "bool"),
+    (["venafi", "timeout_seconds"], "CM_VENAFI_TIMEOUT", "int"),
+    (["venafi", "output", "destination"], "CM_VENAFI_OUTPUT_DEST", "str"),
+    (["venafi", "output", "base_path"], "CM_VENAFI_OUTPUT_PATH", "str"),
+    (["venafi", "output", "vault_path_template"], "CM_VENAFI_VAULT_PATH", "str"),
+    (["venafi", "output", "sm_secret_name_template"], "CM_VENAFI_SM_SECRET_NAME", "str"),
+    (["venafi", "output", "sm_region"], "CM_VENAFI_SM_REGION", "str"),
+    (["venafi", "certificate", "key_size"], "CM_VENAFI_KEY_SIZE", "int"),
+    (["venafi", "approval", "reason"], "CM_VENAFI_APPROVAL_REASON", "str"),
+    # --- ACM ---
+    (["acm", "region"], "CM_ACM_REGION", "str"),
+    (["acm", "output", "destination"], "CM_ACM_OUTPUT_DEST", "str"),
+    (["acm", "output", "base_path"], "CM_ACM_OUTPUT_PATH", "str"),
+    (["acm", "output", "sm_secret_name_template"], "CM_ACM_SM_SECRET_NAME", "str"),
+    (["acm", "output", "sm_region"], "CM_ACM_SM_REGION", "str"),
+    (["acm", "certificate", "key_algorithm"], "CM_ACM_KEY_ALGORITHM", "str"),
+    (["acm", "certificate", "validation_method"], "CM_ACM_VALIDATION_METHOD", "str"),
+    (["acm", "private_ca", "ca_arn"], "CM_ACM_PCA_ARN", "str"),
+    (["acm", "private_ca", "signing_algorithm"], "CM_ACM_PCA_SIGNING_ALGORITHM", "str"),
+    (["acm", "private_ca", "validity_days"], "CM_ACM_PCA_VALIDITY_DAYS", "int"),
+    # --- Remote ---
+    (["remote", "url"], "CM_REMOTE_URL", "str"),
+    (["remote", "timeout_seconds"], "CM_REMOTE_TIMEOUT", "int"),
+    (["remote", "ca_cert"], "CM_REMOTE_CA_CERT", "str"),
+    (["remote", "verify_tls"], "CM_REMOTE_TLS_VERIFY", "bool"),
+    (["remote", "retry_attempts"], "CM_REMOTE_RETRY_ATTEMPTS", "int"),
+    # --- Logging ---
+    (["logging", "level"], "CM_LOG_LEVEL", "str"),
+    (["logging", "log_format"], "CM_LOG_FORMAT", "str"),
+]
+
 
 def _env_overrides() -> JsonDict:
-    """Read all ``CM_*`` environment variables and return as a partial config dict."""
-    e = os.environ.get
+    """Read all ``CM_*`` environment variables and return as a partial config dict.
+
+    Uses the declarative ``_ENV_MAPPINGS`` table to map env vars to config
+    paths with automatic type conversion.  ``_sset`` skips ``None`` values
+    so unset env vars do not pollute the config.
+    """
     overrides: JsonDict = {}
-
-    # Vault
-    _sset(overrides, ["vault", "url"], e("CM_VAULT_URL"))
-    _sset(overrides, ["vault", "auth_method"], e("CM_VAULT_AUTH_METHOD"))
-    _sset(overrides, ["vault", "tls_verify"], _bool(e("CM_VAULT_TLS_VERIFY")))
-    _sset(overrides, ["vault", "timeout_seconds"], _int(e("CM_VAULT_TIMEOUT")))
-    _sset(overrides, ["vault", "ldap", "mount_point"], e("CM_VAULT_LDAP_MOUNT_POINT"))
-    _sset(overrides, ["vault", "aws_iam", "role"], e("CM_VAULT_AWS_ROLE"))
-    _sset(overrides, ["vault", "aws_iam", "mount_point"], e("CM_VAULT_AWS_MOUNT_POINT"))
-    _sset(overrides, ["vault", "aws_iam", "region"], e("CM_VAULT_AWS_REGION"))
-    _sset(overrides, ["vault", "aws_iam", "header_value"], e("CM_VAULT_AWS_HEADER_VALUE"))
-    _sset(overrides, ["vault", "pki", "mount_point"], e("CM_VAULT_PKI_MOUNT"))
-    _sset(overrides, ["vault", "pki", "role_name"], e("CM_VAULT_PKI_ROLE"))
-    _sset(overrides, ["vault", "pki", "ttl"], e("CM_VAULT_PKI_TTL"))
-    _sset(overrides, ["vault", "paths", "digicert_api_key"], e("CM_VAULT_PATH_DIGICERT"))
-    _sset(overrides, ["vault", "paths", "venafi_credentials"], e("CM_VAULT_PATH_VENAFI"))
-
-    # DigiCert
-    _sset(overrides, ["digicert", "base_url"], e("CM_DIGICERT_BASE_URL"))
-    _sset(overrides, ["digicert", "timeout_seconds"], _int(e("CM_DIGICERT_TIMEOUT")))
-    _sset(overrides, ["digicert", "output", "destination"], e("CM_DIGICERT_OUTPUT_DEST"))
-    _sset(overrides, ["digicert", "output", "base_path"], e("CM_DIGICERT_OUTPUT_PATH"))
-    _sset(
-        overrides,
-        ["digicert", "output", "vault_path_template"],
-        e("CM_DIGICERT_VAULT_PATH"),
-    )
-    _sset(
-        overrides,
-        ["digicert", "certificate", "key_size"],
-        _int(e("CM_DIGICERT_KEY_SIZE")),
-    )
-    _sset(overrides, ["digicert", "certificate", "product_name_id"], e("CM_DIGICERT_PRODUCT"))
-    _sset(
-        overrides,
-        ["digicert", "certificate", "validity_years"],
-        _int(e("CM_DIGICERT_VALIDITY_YEARS")),
-    )
-    _sset(overrides, ["digicert", "certificate", "organization_id"], e("CM_DIGICERT_ORG_ID"))
-    _sset(
-        overrides,
-        ["digicert", "certificate", "subject", "organisation"],
-        e("CM_DIGICERT_SUBJECT_ORG"),
-    )
-    _sset(
-        overrides,
-        ["digicert", "certificate", "subject", "organisational_unit"],
-        e("CM_DIGICERT_SUBJECT_OU"),
-    )
-    _sset(
-        overrides,
-        ["digicert", "certificate", "subject", "country"],
-        e("CM_DIGICERT_SUBJECT_COUNTRY"),
-    )
-    _sset(
-        overrides,
-        ["digicert", "certificate", "subject", "state"],
-        e("CM_DIGICERT_SUBJECT_STATE"),
-    )
-    _sset(
-        overrides,
-        ["digicert", "certificate", "subject", "locality"],
-        e("CM_DIGICERT_SUBJECT_LOCALITY"),
-    )
-    _sset(
-        overrides,
-        ["digicert", "polling", "interval_seconds"],
-        _int(e("CM_DIGICERT_POLL_INTERVAL")),
-    )
-    _sset(
-        overrides,
-        ["digicert", "polling", "max_wait_seconds"],
-        _int(e("CM_DIGICERT_POLL_MAX_WAIT")),
-    )
-    _sset(
-        overrides,
-        ["digicert", "retry", "max_attempts"],
-        _int(e("CM_DIGICERT_RETRY_ATTEMPTS")),
-    )
-
-    # Venafi
-    _sset(overrides, ["venafi", "base_url"], e("CM_VENAFI_BASE_URL"))
-    _sset(overrides, ["venafi", "auth_method"], e("CM_VENAFI_AUTH_METHOD"))
-    _sset(overrides, ["venafi", "oauth_client_id"], e("CM_VENAFI_OAUTH_CLIENT_ID"))
-    _sset(overrides, ["venafi", "oauth_scope"], e("CM_VENAFI_OAUTH_SCOPE"))
-    _sset(overrides, ["venafi", "tls_verify"], _bool(e("CM_VENAFI_TLS_VERIFY")))
-    _sset(overrides, ["venafi", "timeout_seconds"], _int(e("CM_VENAFI_TIMEOUT")))
-    _sset(overrides, ["venafi", "output", "destination"], e("CM_VENAFI_OUTPUT_DEST"))
-    _sset(overrides, ["venafi", "output", "base_path"], e("CM_VENAFI_OUTPUT_PATH"))
-    _sset(
-        overrides,
-        ["venafi", "output", "vault_path_template"],
-        e("CM_VENAFI_VAULT_PATH"),
-    )
-    _sset(overrides, ["venafi", "certificate", "key_size"], _int(e("CM_VENAFI_KEY_SIZE")))
-    _sset(overrides, ["venafi", "approval", "reason"], e("CM_VENAFI_APPROVAL_REASON"))
-
-    # ACM
-    _sset(overrides, ["acm", "region"], e("CM_ACM_REGION"))
-    _sset(overrides, ["acm", "output", "destination"], e("CM_ACM_OUTPUT_DEST"))
-    _sset(overrides, ["acm", "output", "base_path"], e("CM_ACM_OUTPUT_PATH"))
-    _sset(
-        overrides,
-        ["acm", "certificate", "key_algorithm"],
-        e("CM_ACM_KEY_ALGORITHM"),
-    )
-    _sset(
-        overrides,
-        ["acm", "certificate", "validation_method"],
-        e("CM_ACM_VALIDATION_METHOD"),
-    )
-    _sset(overrides, ["acm", "private_ca", "ca_arn"], e("CM_ACM_PCA_ARN"))
-    _sset(
-        overrides,
-        ["acm", "private_ca", "signing_algorithm"],
-        e("CM_ACM_PCA_SIGNING_ALGORITHM"),
-    )
-    _sset(
-        overrides,
-        ["acm", "private_ca", "validity_days"],
-        _int(e("CM_ACM_PCA_VALIDITY_DAYS")),
-    )
-
-    # Logging
-    _sset(overrides, ["logging", "level"], e("CM_LOG_LEVEL"))
-    _sset(overrides, ["logging", "format"], e("CM_LOG_FORMAT"))
-
+    for path, env_var, converter in _ENV_MAPPINGS:
+        raw = os.environ.get(env_var)
+        if converter == "bool":
+            value = safe_bool(raw, default=None)
+        elif converter == "int":
+            value = safe_int(raw, default=None)
+        else:
+            value = raw
+        _sset(overrides, path, value)
     return overrides
 
 
@@ -365,7 +234,28 @@ def _env_overrides() -> JsonDict:
 
 _VAULT_AUTH_METHODS: frozenset[str] = frozenset({"approle", "ldap", "aws_iam"})
 _VENAFI_AUTH_METHODS: frozenset[str] = frozenset({"oauth", "ldap"})
-_OUTPUT_DESTINATIONS: frozenset[str] = frozenset({"filesystem", "vault", "both"})
+_VALID_DESTINATION_VALUES: frozenset[str] = frozenset({"filesystem", "vault", "secrets_manager"})
+
+
+def validate_destinations(raw: str | list[str]) -> list[str]:
+    """Validate the ``output.destination`` value and return a list of destination strings.
+
+    Accepted inputs:
+    - Single string ``"filesystem"`` / ``"vault"`` / ``"secrets_manager"``
+    - List ``["filesystem", "vault", "secrets_manager"]``
+    """
+    if isinstance(raw, list):
+        result = [str(d).strip() for d in raw if str(d).strip()]
+    else:
+        result = [str(raw).strip()] if str(raw).strip() else []
+
+    invalid = set(result) - _VALID_DESTINATION_VALUES
+    if invalid:
+        raise ConfigurationError(
+            f"Invalid output destination(s): {sorted(invalid)}. "
+            f"Supported: {sorted(_VALID_DESTINATION_VALUES)}."
+        )
+    return result
 
 
 def validate_config(cfg: JsonDict) -> None:
@@ -393,15 +283,17 @@ def _validate_vault(vault: JsonDict) -> None:
 
 
 def _validate_digicert(digicert: JsonDict) -> None:
-    dest: str = digicert.get("output", {}).get("destination", "")
-    if dest not in _OUTPUT_DESTINATIONS:
-        raise ConfigurationError(
-            f"digicert.output.destination '{dest}' is invalid. "
-            f"Supported: {sorted(_OUTPUT_DESTINATIONS)}."
-        )
-    if dest in ("vault", "both") and not digicert.get("output", {}).get("vault_path_template"):
+    output = digicert.get("output", {})
+    dest = output.get("destination", "filesystem")
+    destinations = validate_destinations(dest)
+    if "vault" in destinations and not output.get("vault_path_template"):
         raise ConfigurationError(
             "digicert output destination includes 'vault' but no vault_path_template is set."
+        )
+    if "secrets_manager" in destinations and not output.get("sm_secret_name_template"):
+        raise ConfigurationError(
+            "digicert output destination includes 'secrets_manager' but no "
+            "sm_secret_name_template is set."
         )
 
 
@@ -409,9 +301,12 @@ def _validate_venafi(venafi: JsonDict) -> None:
     # venafi.base_url is only required when the venafi section has been
     # explicitly configured (auth_method overridden or output destination set).
     # This avoids failing validation for users who only use ACM or DigiCert.
+    output = venafi.get("output", {})
+    dest = output.get("destination", "filesystem")
     has_venafi_config = (
         venafi.get("auth_method") != "oauth"
-        or venafi.get("output", {}).get("destination", "filesystem") != "filesystem"
+        or (isinstance(dest, str) and dest != "filesystem")
+        or isinstance(dest, list)
     )
     if has_venafi_config and not venafi.get("base_url"):
         raise ConfigurationError("venafi.base_url is required. Set CM_VENAFI_BASE_URL.")
@@ -421,11 +316,16 @@ def _validate_venafi(venafi: JsonDict) -> None:
             f"venafi.auth_method '{auth_method}' is not supported. "
             f"Supported: {sorted(_VENAFI_AUTH_METHODS)}."
         )
-    dest: str = venafi.get("output", {}).get("destination", "")
-    if dest not in _OUTPUT_DESTINATIONS:
+    destinations = validate_destinations(dest)
+    # Validate required templates for vault/secrets_manager destinations
+    if "vault" in destinations and not output.get("vault_path_template"):
         raise ConfigurationError(
-            f"venafi.output.destination '{dest}' is invalid. "
-            f"Supported: {sorted(_OUTPUT_DESTINATIONS)}."
+            "venafi output destination includes 'vault' but no vault_path_template is set."
+        )
+    if "secrets_manager" in destinations and not output.get("sm_secret_name_template"):
+        raise ConfigurationError(
+            "venafi output destination includes 'secrets_manager' but no "
+            "sm_secret_name_template is set."
         )
 
 
@@ -457,19 +357,31 @@ def _sset(d: JsonDict, path: list[str], value: Any) -> None:
     node[path[-1]] = value
 
 
-def _bool(raw: str | None) -> bool | None:
-    """Convert a string env var to bool."""
+def safe_bool(raw: str | None, default: bool | None = False) -> bool | None:
+    """Convert a string env var to bool with a default.
+
+    Returns *default* when *raw* is ``None`` (env var unset).
+    Pass ``default=None`` to return ``None`` for unset variables.
+    """
     if raw is None:
-        return None
+        return default
     return raw.strip().lower() in ("1", "true", "yes", "on")
 
 
-def _int(raw: str | None) -> int | None:
-    """Convert a string env var to int."""
+def safe_int(raw: str | None, default: int | None = 0) -> int | None:
+    """Convert a string to int, returning *default* on ``None`` or parse failure.
+
+    Pass ``default=None`` to return ``None`` for unset variables.
+    """
     if raw is None:
-        return None
+        return default
     try:
         return int(raw)
     except ValueError:
-        logger.warning("Could not convert env var value '%s' to int; ignoring.", raw)
-        return None
+        if default is not None:
+            logger.warning(
+                "Could not convert env var value '%s' to int; using default %d.", raw, default
+            )
+        else:
+            logger.warning("Could not convert env var value '%s' to int; ignoring.", raw)
+        return default

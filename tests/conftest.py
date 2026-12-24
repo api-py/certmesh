@@ -212,5 +212,182 @@ def pkcs12_bundle(
 
 
 @pytest.fixture()
+def expired_cert_pem(rsa_private_key: rsa.RSAPrivateKey) -> bytes:
+    """A self-signed certificate that expired yesterday."""
+    subject = issuer = x509.Name(
+        [
+            x509.NameAttribute(NameOID.COUNTRY_NAME, "US"),
+            x509.NameAttribute(NameOID.ORGANIZATION_NAME, "Test Org"),
+            x509.NameAttribute(NameOID.COMMON_NAME, "expired.example.com"),
+        ]
+    )
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(issuer)
+        .public_key(rsa_private_key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(
+            datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=365)
+        )
+        .not_valid_after(datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=1))
+        .sign(rsa_private_key, hashes.SHA256())
+    )
+    return cert.public_bytes(serialization.Encoding.PEM)
+
+
+@pytest.fixture()
+def ca_key() -> rsa.RSAPrivateKey:
+    """A separate RSA key for the test CA."""
+    return rsa.generate_private_key(public_exponent=65537, key_size=2048)
+
+
+@pytest.fixture()
+def ca_cert_pem(ca_key: rsa.RSAPrivateKey) -> bytes:
+    """A self-signed CA certificate for chain validation tests."""
+    subject = issuer = x509.Name(
+        [
+            x509.NameAttribute(NameOID.COUNTRY_NAME, "US"),
+            x509.NameAttribute(NameOID.ORGANIZATION_NAME, "Test CA"),
+            x509.NameAttribute(NameOID.COMMON_NAME, "Test Root CA"),
+        ]
+    )
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(issuer)
+        .public_key(ca_key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(datetime.datetime.now(datetime.timezone.utc))
+        .not_valid_after(
+            datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=3650)
+        )
+        .add_extension(
+            x509.BasicConstraints(ca=True, path_length=None),
+            critical=True,
+        )
+        .sign(ca_key, hashes.SHA256())
+    )
+    return cert.public_bytes(serialization.Encoding.PEM)
+
+
+@pytest.fixture()
+def ca_signed_cert_pem(
+    rsa_private_key: rsa.RSAPrivateKey,
+    ca_key: rsa.RSAPrivateKey,
+    ca_cert_pem: bytes,
+) -> bytes:
+    """A leaf certificate signed by the test CA."""
+    ca_cert = x509.load_pem_x509_certificate(ca_cert_pem)
+    subject = x509.Name(
+        [
+            x509.NameAttribute(NameOID.COUNTRY_NAME, "US"),
+            x509.NameAttribute(NameOID.ORGANIZATION_NAME, "Test Org"),
+            x509.NameAttribute(NameOID.COMMON_NAME, "leaf.example.com"),
+        ]
+    )
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(ca_cert.subject)
+        .public_key(rsa_private_key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(datetime.datetime.now(datetime.timezone.utc))
+        .not_valid_after(
+            datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=365)
+        )
+        .sign(ca_key, hashes.SHA256())
+    )
+    return cert.public_bytes(serialization.Encoding.PEM)
+
+
+@pytest.fixture()
+def mismatched_private_key_pem() -> bytes:
+    """An RSA private key that does NOT match any other test certificate."""
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    return key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.TraditionalOpenSSL,
+        encryption_algorithm=serialization.NoEncryption(),
+    )
+
+
+@pytest.fixture()
+def intermediate_key() -> rsa.RSAPrivateKey:
+    """A separate RSA key for the intermediate CA."""
+    return rsa.generate_private_key(public_exponent=65537, key_size=2048)
+
+
+@pytest.fixture()
+def intermediate_cert_pem(
+    intermediate_key: rsa.RSAPrivateKey,
+    ca_key: rsa.RSAPrivateKey,
+    ca_cert_pem: bytes,
+) -> bytes:
+    """An intermediate CA certificate signed by the root CA."""
+    ca_cert = x509.load_pem_x509_certificate(ca_cert_pem)
+    subject = x509.Name(
+        [
+            x509.NameAttribute(NameOID.COUNTRY_NAME, "US"),
+            x509.NameAttribute(NameOID.ORGANIZATION_NAME, "Test Intermediate CA"),
+            x509.NameAttribute(NameOID.COMMON_NAME, "Test Intermediate CA"),
+        ]
+    )
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(ca_cert.subject)
+        .public_key(intermediate_key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(datetime.datetime.now(datetime.timezone.utc))
+        .not_valid_after(
+            datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=1825)
+        )
+        .add_extension(
+            x509.BasicConstraints(ca=True, path_length=0),
+            critical=True,
+        )
+        .sign(ca_key, hashes.SHA256())
+    )
+    return cert.public_bytes(serialization.Encoding.PEM)
+
+
+@pytest.fixture()
+def leaf_from_intermediate_pem(
+    rsa_private_key: rsa.RSAPrivateKey,
+    intermediate_key: rsa.RSAPrivateKey,
+    intermediate_cert_pem: bytes,
+) -> bytes:
+    """A leaf certificate signed by the intermediate CA."""
+    intermediate_cert = x509.load_pem_x509_certificate(intermediate_cert_pem)
+    subject = x509.Name(
+        [
+            x509.NameAttribute(NameOID.COUNTRY_NAME, "US"),
+            x509.NameAttribute(NameOID.ORGANIZATION_NAME, "Test Org"),
+            x509.NameAttribute(NameOID.COMMON_NAME, "deep-leaf.example.com"),
+        ]
+    )
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(intermediate_cert.subject)
+        .public_key(rsa_private_key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(datetime.datetime.now(datetime.timezone.utc))
+        .not_valid_after(
+            datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=365)
+        )
+        .sign(intermediate_key, hashes.SHA256())
+    )
+    return cert.public_bytes(serialization.Encoding.PEM)
+
+
+@pytest.fixture()
+def two_level_chain_pem(intermediate_cert_pem: bytes, ca_cert_pem: bytes) -> bytes:
+    """Concatenated PEM chain: intermediate + root CA."""
+    return intermediate_cert_pem + ca_cert_pem
+
+
+@pytest.fixture()
 def mock_vault_client() -> MagicMock:
     return MagicMock()

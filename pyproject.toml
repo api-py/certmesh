@@ -1,29 +1,47 @@
 [build-system]
-requires = ["setuptools>=68", "wheel"]
-build-backend = "setuptools.build_meta"
+requires = ["hatchling", "hatch-vcs"]
+build-backend = "hatchling.build"
 
 [project]
 name = "certmesh"
-version = "3.0.0"
-description = "Automated TLS certificate lifecycle client for DigiCert, Venafi TPP, HashiCorp Vault PKI, and AWS ACM"
+dynamic = ["version"]
+description = "Multi-provider TLS certificate lifecycle management — DigiCert, Venafi TPP, Vault PKI, ACM, Let's Encrypt"
 readme = "README.md"
-license = { text = "MIT" }
+license = "MIT"
 requires-python = ">=3.10"
+authors = [
+    { name = "Dejan Gregor", email = "sreengineer@users.noreply.github.com" },
+]
+maintainers = [
+    { name = "Dejan Gregor", email = "sreengineer@users.noreply.github.com" },
+]
 keywords = [
     "tls",
     "certificate",
+    "pki",
+    "ssl",
+    "x509",
     "digicert",
     "venafi",
     "vault",
-    "pki",
     "acm",
-    "aws",
+    "letsencrypt",
+    "acme",
+    "kubernetes",
+    "helm",
+    "devops",
+    "security",
+    "certificate-management",
     "automation",
+    "cloud-native",
+    "infrastructure",
 ]
 classifiers = [
-    "Development Status :: 4 - Beta",
+    "Development Status :: 5 - Production/Stable",
+    "Environment :: Console",
     "Intended Audience :: Developers",
     "Intended Audience :: System Administrators",
+    "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
@@ -32,6 +50,10 @@ classifiers = [
     "Programming Language :: Python :: 3.14",
     "Topic :: Security :: Cryptography",
     "Topic :: System :: Systems Administration",
+    "Topic :: Internet",
+    "Topic :: Utilities",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
     "Typing :: Typed",
 ]
 
@@ -44,6 +66,20 @@ dependencies = [
     "boto3>=1.28.0",
     "click>=8.1.0",
     "python-dotenv>=1.0.0",
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.30.0",
+    "gunicorn>=22.0.0",
+    "pyjwt[crypto]>=2.8.0",
+    "prometheus-client>=0.20.0",
+    "httpx>=0.27.0",
+    "pydantic>=2.0",
+    "slowapi>=0.1.9",
+    "python-json-logger>=2.0.0",
+    "acme>=2.0.0",
+    "josepy>=1.13.0",
+    "jinja2>=3.1.0",
+    "python-multipart>=0.0.9",
+    "itsdangerous>=2.1.0",
 ]
 
 [project.optional-dependencies]
@@ -53,19 +89,42 @@ dev = [
     "pytest-mock>=3.12.0",
     "responses>=0.24.0",
     "freezegun>=1.3.0",
-    "moto[acm,acm-pca,iam,sts]>=4.2.0",
+    "moto[acm,acm-pca,iam,sts,secretsmanager]>=4.2.0",
     "ruff>=0.4.0",
+    "pytest-asyncio>=0.23.0",
+    "pytest-playwright>=0.5.0",
+]
+integration = [
+    "vcert>=0.17.0",
 ]
 
 [project.scripts]
-certmesh = "certmesh.cli:cli"
+certmesh = "certmesh.cli:main"
 
-[tool.setuptools.packages.find]
-where = ["src"]
-include = ["certmesh*"]
+[project.urls]
+Homepage = "https://github.com/SCGIS-Wales/certmesh"
+Repository = "https://github.com/SCGIS-Wales/certmesh"
+Issues = "https://github.com/SCGIS-Wales/certmesh/issues"
+Documentation = "https://github.com/SCGIS-Wales/certmesh#readme"
+Changelog = "https://github.com/SCGIS-Wales/certmesh/releases"
 
-[tool.setuptools.package-data]
-certmesh = ["py.typed"]
+# ---------------------------------------------------------------------------
+# hatch
+# ---------------------------------------------------------------------------
+[tool.hatch.version]
+source = "vcs"
+
+[tool.hatch.build.hooks.vcs]
+version-file = "src/certmesh/_version.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/certmesh"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"config/config.yaml" = "certmesh/config/config.yaml"
+
+[tool.hatch.build.targets.sdist]
+include = ["src/certmesh/", "config/", "tests/", "README.md", "LICENSE", "pyproject.toml"]
 
 # ---------------------------------------------------------------------------
 # ruff
@@ -74,6 +133,7 @@ certmesh = ["py.typed"]
 target-version = "py310"
 line-length = 99
 src = ["src", "tests"]
+exclude = ["src/certmesh/_version.py"]
 
 [tool.ruff.lint]
 select = [
@@ -84,9 +144,12 @@ select = [
     "N",    # pep8-naming
     "UP",   # pyupgrade
     "B",    # flake8-bugbear
+    "BLE",  # flake8-blind-except
     "A",    # flake8-builtins
+    "C90",  # mccabe complexity
     "SIM",  # flake8-simplify
     "TC",   # flake8-type-checking
+    "FAST", # fastapi best practices
     "RUF",  # ruff-specific
 ]
 ignore = [
@@ -97,6 +160,7 @@ ignore = [
     "TC002",  # move third-party import into type-checking block
     "TC003",  # move stdlib import into type-checking block
     "RUF043", # raw strings in match patterns - overly strict for tests
+    "B008",   # Depends() in function defaults is standard FastAPI pattern
 ]
 
 [tool.ruff.lint.isort]
@@ -107,7 +171,10 @@ known-first-party = ["certmesh"]
 # ---------------------------------------------------------------------------
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-v --tb=short --strict-markers"
+addopts = "-v --tb=short --strict-markers -m 'not integration'"
+markers = [
+    "integration: integration tests requiring external services (deselect with '-m not integration')",
+]
 
 # ---------------------------------------------------------------------------
 # coverage

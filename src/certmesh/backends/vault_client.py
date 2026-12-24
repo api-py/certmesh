@@ -39,6 +39,7 @@ from hvac.exceptions import (
     VaultError as HvacVaultError,
 )
 
+from certmesh import JsonDict
 from certmesh.exceptions import (
     ConfigurationError,
     VaultAuthenticationError,
@@ -49,8 +50,6 @@ from certmesh.exceptions import (
 )
 
 logger = logging.getLogger(__name__)
-
-JsonDict = dict[str, Any]
 SecretData = dict[str, str]
 
 _SUPPORTED_AUTH_METHODS: frozenset[str] = frozenset({"approle", "ldap", "aws_iam"})
@@ -97,7 +96,7 @@ def _auth_approle(client: hvac.Client, approle_cfg: JsonDict) -> None:
     except (Unauthorized, HvacVaultError) as exc:
         raise VaultAuthenticationError(f"Vault AppRole authentication failed: {exc}.") from exc
 
-    logger.info("Vault: authenticated via AppRole.")
+    logger.info("Vault authenticated via AppRole")
 
 
 def _auth_ldap(client: hvac.Client, ldap_cfg: JsonDict) -> None:
@@ -125,12 +124,17 @@ def _auth_ldap(client: hvac.Client, ldap_cfg: JsonDict) -> None:
             mount_point=mount_point,
         )
     except (Unauthorized, HvacVaultError) as exc:
+        # SEC-17: Do not include the username in the exception message —
+        # it propagates to API error responses via str(exc) in middleware.
+        logger.warning(
+            "Vault LDAP authentication failed",
+            extra={"mount_point": mount_point, "error": str(exc)},
+        )
         raise VaultAuthenticationError(
-            f"Vault LDAP authentication failed for user '{username}' "
-            f"(mount_point='{mount_point}'): {exc}."
+            f"Vault LDAP authentication failed (mount_point='{mount_point}'): {exc}."
         ) from exc
 
-    logger.info("Vault: authenticated via LDAP as '%s'.", username)
+    logger.info("Vault authenticated via LDAP", extra={"mount_point": mount_point})
 
 
 def _auth_aws_iam(client: hvac.Client, aws_iam_cfg: JsonDict) -> None:
@@ -193,7 +197,7 @@ def _auth_aws_iam(client: hvac.Client, aws_iam_cfg: JsonDict) -> None:
             f"(mount_point='{mount_point}'): {exc}."
         ) from exc
 
-    logger.info("Vault: authenticated via AWS IAM (role='%s').", vault_role)
+    logger.info("Vault authenticated via AWS IAM", extra={"role": vault_role})
 
 
 # =============================================================================
@@ -202,7 +206,14 @@ def _auth_aws_iam(client: hvac.Client, aws_iam_cfg: JsonDict) -> None:
 
 
 def get_authenticated_client(vault_cfg: JsonDict) -> hvac.Client:
-    """Build and authenticate an hvac.Client using the configured auth method."""
+    """Build and authenticate an hvac.Client using the configured auth method.
+
+    .. note::
+        The returned client holds a single token with a finite TTL.
+        Long-running services should monitor ``client.is_authenticated()``
+        and re-authenticate when the token expires.  For Kubernetes
+        deployments, Vault Agent sidecar token renewal is recommended.
+    """
     client = _build_client(vault_cfg)
     auth_method: str = vault_cfg.get("auth_method", "approle")
 
@@ -212,7 +223,7 @@ def get_authenticated_client(vault_cfg: JsonDict) -> hvac.Client:
             f"Supported values: {sorted(_SUPPORTED_AUTH_METHODS)}"
         )
 
-    logger.debug("Vault: authenticating via method '%s'.", auth_method)
+    logger.debug("Vault authenticating", extra={"auth_method": auth_method})
 
     if auth_method == "approle":
         if "approle" not in vault_cfg:
@@ -261,10 +272,11 @@ def read_secret_field(client: hvac.Client, path: str, field: str) -> str:
     """Read a single field from a Vault KV v2 secret."""
     data = read_all_secret_fields(client, path)
     if field not in data:
-        raise VaultSecretNotFoundError(
-            f"Field '{field}' not found in Vault secret at '{path}'. "
-            f"Available fields: {sorted(data.keys())}"
+        logger.debug(
+            "Field not found in Vault secret",
+            extra={"path": path, "field": field, "available_count": len(data)},
         )
+        raise VaultSecretNotFoundError(f"Field '{field}' not found in Vault secret at '{path}'.")
     return data[field]
 
 
@@ -311,7 +323,124 @@ def write_secret(client: hvac.Client, path: str, data: SecretData) -> None:
     except HvacVaultError as exc:
         raise VaultWriteError(f"Failed to write to Vault path '{path}': {exc}") from exc
 
-    logger.info("Vault: wrote %d field(s) to path '%s'.", len(data), path)
+    logger.info("Vault wrote secret to KV v2", extra={"field_count": len(data), "path": path})
+
+
+# =============================================================================
+# KV v1 read helpers
+# =============================================================================
+
+
+def read_all_secret_fields_v1(client: hvac.Client, path: str) -> SecretData:
+    """Read all key-value fields from a Vault KV v1 secret.
+
+    KV v1 secrets are single-wrapped: ``response["data"]`` contains the
+    secret data directly, unlike KV v2 which has ``response["data"]["data"]``.
+    """
+    mount_point, sub_path = _split_path(path)
+
+    try:
+        response: JsonDict = client.secrets.kv.v1.read_secret(
+            path=sub_path,
+            mount_point=mount_point,
+        )
+    except InvalidPath as exc:
+        raise VaultSecretNotFoundError(
+            f"Vault secret not found at path '{path}' (KV v1)."
+        ) from exc
+    except (Forbidden, Unauthorized) as exc:
+        raise VaultAuthenticationError(
+            f"Access denied reading Vault path '{path}' (KV v1): {exc}"
+        ) from exc
+    except HvacVaultError as exc:
+        raise VaultSecretNotFoundError(
+            f"Failed to read Vault secret at '{path}' (KV v1): {exc}"
+        ) from exc
+
+    return response.get("data", {})
+
+
+def read_secret_field_v1(client: hvac.Client, path: str, field: str) -> str:
+    """Read a single field from a Vault KV v1 secret."""
+    data = read_all_secret_fields_v1(client, path)
+    if field not in data:
+        logger.debug(
+            "Field not found in Vault secret (KV v1)",
+            extra={"path": path, "field": field, "available_count": len(data)},
+        )
+        raise VaultSecretNotFoundError(
+            f"Field '{field}' not found in Vault secret at '{path}' (KV v1)."
+        )
+    return data[field]
+
+
+# =============================================================================
+# KV v1 write helper
+# =============================================================================
+
+
+def write_secret_v1(client: hvac.Client, path: str, data: SecretData) -> None:
+    """Write or update key-value data in a Vault KV v1 secret path."""
+    mount_point, sub_path = _split_path(path)
+
+    try:
+        client.secrets.kv.v1.create_or_update_secret(
+            path=sub_path,
+            secret=data,
+            mount_point=mount_point,
+        )
+    except (Forbidden, Unauthorized) as exc:
+        raise VaultAuthenticationError(
+            f"Access denied writing to Vault path '{path}' (KV v1): {exc}"
+        ) from exc
+    except HvacVaultError as exc:
+        raise VaultWriteError(f"Failed to write to Vault path '{path}' (KV v1): {exc}") from exc
+
+    logger.info("Vault wrote secret to KV v1", extra={"field_count": len(data), "path": path})
+
+
+# =============================================================================
+# Version-aware dispatch wrappers
+# =============================================================================
+
+
+def read_secret_versioned(
+    client: hvac.Client,
+    path: str,
+    field: str,
+    *,
+    kv_version: int = 2,
+) -> str:
+    """Read a single field, dispatching to KV v1 or v2 as configured."""
+    if kv_version == 1:
+        return read_secret_field_v1(client, path, field)
+    return read_secret_field(client, path, field)
+
+
+def read_all_secrets_versioned(
+    client: hvac.Client,
+    path: str,
+    *,
+    kv_version: int = 2,
+) -> SecretData:
+    """Read all fields, dispatching to KV v1 or v2 as configured."""
+    if kv_version == 1:
+        return read_all_secret_fields_v1(client, path)
+    return read_all_secret_fields(client, path)
+
+
+def write_secret_versioned(
+    client: hvac.Client,
+    path: str,
+    data: SecretData,
+    *,
+    kv_version: int = 2,
+) -> None:
+    """Write secret data, dispatching to KV v1 or v2 as configured."""
+    if kv_version == 1:
+        write_secret_v1(client, path, data)
+    else:
+        write_secret(client, path, data)
 
 
 # =============================================================================
@@ -390,11 +519,13 @@ def issue_pki_certificate(
         raise VaultPKIError(f"Vault PKI issue returned no certificate for CN='{common_name}'.")
 
     logger.info(
-        "Vault PKI: issued certificate for CN='%s' (serial=%s, mount='%s', role='%s').",
-        common_name,
-        data.get("serial_number", "unknown"),
-        mount_point,
-        role_name,
+        "Vault PKI issued certificate",
+        extra={
+            "common_name": common_name,
+            "serial_number": data.get("serial_number", "unknown"),
+            "mount_point": mount_point,
+            "role_name": role_name,
+        },
     )
     return data
 
@@ -477,11 +608,13 @@ def sign_pki_certificate(
         raise VaultPKIError(f"Vault PKI sign returned no certificate for CN='{common_name}'.")
 
     logger.info(
-        "Vault PKI: signed CSR for CN='%s' (serial=%s, mount='%s', role='%s').",
-        common_name,
-        data.get("serial_number", "unknown"),
-        mount_point,
-        role_name,
+        "Vault PKI signed CSR",
+        extra={
+            "common_name": common_name,
+            "serial_number": data.get("serial_number", "unknown"),
+            "mount_point": mount_point,
+            "role_name": role_name,
+        },
     )
     return data
 
@@ -527,9 +660,8 @@ def revoke_pki_certificate(
         ) from exc
 
     logger.info(
-        "Vault PKI: revoked certificate serial='%s' (mount='%s').",
-        serial_number,
-        mount_point,
+        "Vault PKI revoked certificate",
+        extra={"serial_number": serial_number, "mount_point": mount_point},
     )
     return response.get("data", {})
 
@@ -570,7 +702,9 @@ def list_pki_certificates(
         ) from exc
 
     keys: list[str] = response.get("data", {}).get("keys", [])
-    logger.info("Vault PKI: listed %d certificate(s) (mount='%s').", len(keys), mount_point)
+    logger.info(
+        "Vault PKI listed certificates", extra={"count": len(keys), "mount_point": mount_point}
+    )
     return keys
 
 

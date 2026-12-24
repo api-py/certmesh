@@ -12,12 +12,12 @@ import yaml
 
 from certmesh.exceptions import ConfigurationError
 from certmesh.settings import (
-    _bool,
     _deep_merge,
-    _int,
     _sset,
     build_config,
     configure_logging,
+    safe_bool,
+    safe_int,
     validate_config,
 )
 
@@ -70,28 +70,40 @@ class TestSset:
         assert d["a"]["b"] == 2
 
 
-class TestBool:
+class TestSafeBool:
     @pytest.mark.parametrize("val", ["1", "true", "True", "yes", "on", "  TRUE  "])
     def test_truthy(self, val: str) -> None:
-        assert _bool(val) is True
+        assert safe_bool(val, default=None) is True
 
     @pytest.mark.parametrize("val", ["0", "false", "no", "off", "other"])
     def test_falsy(self, val: str) -> None:
-        assert _bool(val) is False
+        assert safe_bool(val, default=None) is False
 
-    def test_none(self) -> None:
-        assert _bool(None) is None
+    def test_none_returns_none_default(self) -> None:
+        assert safe_bool(None, default=None) is None
+
+    def test_none_returns_false_default(self) -> None:
+        assert safe_bool(None) is False
+
+    def test_none_returns_true_default(self) -> None:
+        assert safe_bool(None, default=True) is True
 
 
-class TestInt:
+class TestSafeInt:
     def test_valid(self) -> None:
-        assert _int("42") == 42
+        assert safe_int("42", default=None) == 42
 
     def test_invalid(self) -> None:
-        assert _int("abc") is None
+        assert safe_int("abc", default=None) is None
 
-    def test_none(self) -> None:
-        assert _int(None) is None
+    def test_none_returns_none_default(self) -> None:
+        assert safe_int(None, default=None) is None
+
+    def test_none_returns_zero_default(self) -> None:
+        assert safe_int(None) == 0
+
+    def test_none_returns_custom_default(self) -> None:
+        assert safe_int(None, default=42) == 42
 
 
 class TestBuildConfig:

@@ -27,10 +27,40 @@ References
 ----------
 * ACM API:     https://docs.aws.amazon.com/acm/latest/APIReference/
 * ACM-PCA API: https://docs.aws.amazon.com/privateca/latest/APIReference/
+
+Protocol
+--------
+All ACM API calls are HTTP POST to ``https://acm.{region}.amazonaws.com/``
+with ``Content-Type: application/x-amz-json-1.1``.  Operations are
+specified via the ``X-Amz-Target`` header using
+``CertificateManager.{OperationName}``.
+
+Authentication uses SigV4 (``aws4_request``); service name for signing is
+``acm``.  boto3 handles signing automatically.
+
+Error handling
+--------------
+All ACM errors surface as HTTP 400 with ``botocore.exceptions.ClientError``.
+Retryable error codes: ``ThrottlingException``, ``RequestInProgressException``,
+``ConflictException``.  Non-retryable: ``ResourceNotFoundException``,
+``InvalidArnException``, ``ResourceInUseException``, ``InvalidStateException``.
+
+Certificate validity
+--------------------
+From 15 March 2026 (SC-081 / CA/Browser Forum), maximum publicly trusted
+TLS certificate validity is 398 days.  ACM-issued certificates now have a
+maximum validity of 395 days.
+
+ExportCertificate
+-----------------
+As of June 17, 2025, ACM public certificates can also be exported.
+Certificates created before that date cannot be exported.
+Private CA certificates have always been exportable.
 """
 
 from __future__ import annotations
 
+import functools
 import logging
 import time
 from dataclasses import dataclass, field
@@ -40,6 +70,7 @@ from typing import Any
 import boto3
 import botocore.exceptions
 
+from certmesh import JsonDict
 from certmesh import certificate_utils as cu
 from certmesh.certificate_utils import CertificateBundle
 from certmesh.exceptions import (
@@ -51,8 +82,6 @@ from certmesh.exceptions import (
 )
 
 logger = logging.getLogger(__name__)
-
-JsonDict = dict[str, Any]
 
 
 # =============================================================================
@@ -71,6 +100,11 @@ _VALID_KEY_ALGORITHMS: frozenset[str] = frozenset(
 )
 
 _VALID_VALIDATION_METHODS: frozenset[str] = frozenset({"DNS", "EMAIL"})
+
+_PRIVATE_CA_ARN_REQUIRED_MSG = (
+    "Private CA ARN is required.  Set acm.private_ca.ca_arn in the "
+    "config or pass ca_arn explicitly."
+)
 
 _TERMINAL_STATUSES: frozenset[str] = frozenset(
     {
@@ -170,22 +204,39 @@ def _boto_error_message(exc: botocore.exceptions.ClientError) -> str:
 # =============================================================================
 
 
-def _build_acm_client(acm_cfg: JsonDict) -> Any:
-    """Create a boto3 ACM client from configuration."""
+@functools.lru_cache(maxsize=16)
+def _cached_acm_client(region: str | None) -> Any:
+    """Return a cached boto3 ACM client for *region*.
+
+    boto3 clients are thread-safe; creating one per region once and
+    reusing it avoids the overhead of repeated credential lookups and
+    connection setup (Issue #22).
+    """
     kwargs: dict[str, Any] = {}
-    region = acm_cfg.get("region")
     if region:
         kwargs["region_name"] = region
     return boto3.client("acm", **kwargs)
 
 
-def _build_acm_pca_client(acm_cfg: JsonDict) -> Any:
-    """Create a boto3 ACM-PCA client from configuration."""
+@functools.lru_cache(maxsize=16)
+def _cached_acm_pca_client(region: str | None) -> Any:
+    """Return a cached boto3 ACM-PCA client for *region* (Issue #22)."""
     kwargs: dict[str, Any] = {}
-    region = acm_cfg.get("region")
     if region:
         kwargs["region_name"] = region
     return boto3.client("acm-pca", **kwargs)
+
+
+def _build_acm_client(acm_cfg: JsonDict) -> Any:
+    """Return a boto3 ACM client, reusing a cached instance per region."""
+    region: str | None = acm_cfg.get("region") or None
+    return _cached_acm_client(region)
+
+
+def _build_acm_pca_client(acm_cfg: JsonDict) -> Any:
+    """Return a boto3 ACM-PCA client, reusing a cached instance per region."""
+    region: str | None = acm_cfg.get("region") or None
+    return _cached_acm_pca_client(region)
 
 
 # =============================================================================
@@ -193,32 +244,22 @@ def _build_acm_pca_client(acm_cfg: JsonDict) -> Any:
 # =============================================================================
 
 
-def request_certificate(
+def _resolve_request_params(
     acm_cfg: JsonDict,
     domain_name: str,
-    *,
-    subject_alternative_names: list[str] | None = None,
-    validation_method: str | None = None,
-    key_algorithm: str | None = None,
-    idempotency_token: str | None = None,
-    tags: list[JsonDict] | None = None,
-) -> str:
-    """Request a new public TLS certificate via ACM.
-
-    Args:
-        acm_cfg: The ``acm`` section of the application config.
-        domain_name: Primary fully-qualified domain name for the certificate.
-        subject_alternative_names: Optional additional SANs.
-        validation_method: ``"DNS"`` or ``"EMAIL"``.  Defaults to config value.
-        key_algorithm: Key algorithm (e.g. ``"RSA_2048"``, ``"EC_prime256v1"``).
-        idempotency_token: Optional idempotency token for the request.
-        tags: Optional list of ``{"Key": ..., "Value": ...}`` tag dicts.
+    subject_alternative_names: list[str] | None,
+    validation_method: str | None,
+    key_algorithm: str | None,
+    idempotency_token: str | None,
+    tags: list[JsonDict] | None,
+) -> tuple[JsonDict, str, str]:
+    """Resolve effective values and build the API parameter dict for ``RequestCertificate``.
 
     Returns:
-        The ARN of the newly requested certificate.
+        A tuple of ``(params, effective_validation, effective_algorithm)``.
 
     Raises:
-        ACMRequestError: If the ACM request fails.
+        ACMRequestError: If validation method or key algorithm is invalid.
     """
     cert_cfg: JsonDict = acm_cfg.get("certificate", {})
     effective_validation = validation_method or cert_cfg.get("validation_method", "DNS")
@@ -251,6 +292,48 @@ def request_certificate(
     if tags:
         params["Tags"] = tags
 
+    return params, effective_validation, effective_algorithm
+
+
+def request_certificate(
+    acm_cfg: JsonDict,
+    domain_name: str,
+    *,
+    subject_alternative_names: list[str] | None = None,
+    validation_method: str | None = None,
+    key_algorithm: str | None = None,
+    idempotency_token: str | None = None,
+    tags: list[JsonDict] | None = None,
+) -> str:
+    """Request a new public TLS certificate via ACM.
+
+    Spec reference: ``CertificateManager.RequestCertificate``
+
+    Args:
+        acm_cfg: The ``acm`` section of the application config.
+        domain_name: Primary fully-qualified domain name for the certificate.
+        subject_alternative_names: Optional additional SANs.
+        validation_method: ``"DNS"`` or ``"EMAIL"``.  Defaults to config value.
+        key_algorithm: Key algorithm (e.g. ``"RSA_2048"``, ``"EC_prime256v1"``).
+        idempotency_token: Optional idempotency token for the request.
+        tags: Optional list of ``{"Key": ..., "Value": ...}`` tag dicts.
+
+    Returns:
+        The ARN of the newly requested certificate.
+
+    Raises:
+        ACMRequestError: If the ACM request fails.
+    """
+    params, effective_validation, effective_algorithm = _resolve_request_params(
+        acm_cfg,
+        domain_name,
+        subject_alternative_names,
+        validation_method,
+        key_algorithm,
+        idempotency_token,
+        tags,
+    )
+
     client = _build_acm_client(acm_cfg)
     try:
         response = client.request_certificate(**params)
@@ -260,13 +343,20 @@ def request_certificate(
             f"[{_boto_error_code(exc)}] {_boto_error_message(exc)}"
         ) from exc
 
-    cert_arn: str = response["CertificateArn"]
+    cert_arn = response.get("CertificateArn")
+    if not cert_arn:
+        raise ACMRequestError(
+            f"ACM request_certificate response missing 'CertificateArn' "
+            f"for domain '{domain_name}'."
+        )
     logger.info(
-        "ACM: requested certificate for domain='%s' (arn=%s, algo=%s, validation=%s).",
-        domain_name,
-        cert_arn,
-        effective_algorithm,
-        effective_validation,
+        "ACM: requested certificate.",
+        extra={
+            "domain": domain_name,
+            "arn": cert_arn,
+            "algorithm": effective_algorithm,
+            "validation": effective_validation,
+        },
     )
     return cert_arn
 
@@ -276,11 +366,34 @@ def request_certificate(
 # =============================================================================
 
 
+def _parse_certificate_detail(cert: JsonDict, certificate_arn: str) -> ACMCertificateDetail:
+    """Build an ``ACMCertificateDetail`` from the raw API ``Certificate`` dict."""
+    return ACMCertificateDetail(
+        certificate_arn=cert.get("CertificateArn", certificate_arn),
+        domain_name=cert.get("DomainName", ""),
+        subject_alternative_names=cert.get("SubjectAlternativeNames", []),
+        status=cert.get("Status", ""),
+        type=cert.get("Type", ""),
+        key_algorithm=cert.get("KeyAlgorithm", ""),
+        serial=cert.get("Serial", ""),
+        issuer=cert.get("Issuer", ""),
+        not_before=cert.get("NotBefore"),
+        not_after=cert.get("NotAfter"),
+        created_at=cert.get("CreatedAt"),
+        renewal_eligibility=cert.get("RenewalEligibility", ""),
+        in_use_by=cert.get("InUseBy", []),
+        failure_reason=cert.get("FailureReason", ""),
+        raw=cert,
+    )
+
+
 def describe_certificate(
     acm_cfg: JsonDict,
     certificate_arn: str,
 ) -> ACMCertificateDetail:
     """Get full details of a certificate by ARN.
+
+    Spec reference: ``CertificateManager.DescribeCertificate``
 
     Args:
         acm_cfg: The ``acm`` section of the application config.
@@ -303,29 +416,11 @@ def describe_certificate(
         ) from exc
 
     cert: JsonDict = response.get("Certificate", {})
-    detail = ACMCertificateDetail(
-        certificate_arn=cert.get("CertificateArn", certificate_arn),
-        domain_name=cert.get("DomainName", ""),
-        subject_alternative_names=cert.get("SubjectAlternativeNames", []),
-        status=cert.get("Status", ""),
-        type=cert.get("Type", ""),
-        key_algorithm=cert.get("KeyAlgorithm", ""),
-        serial=cert.get("Serial", ""),
-        issuer=cert.get("Issuer", ""),
-        not_before=cert.get("NotBefore"),
-        not_after=cert.get("NotAfter"),
-        created_at=cert.get("CreatedAt"),
-        renewal_eligibility=cert.get("RenewalEligibility", ""),
-        in_use_by=cert.get("InUseBy", []),
-        failure_reason=cert.get("FailureReason", ""),
-        raw=cert,
-    )
+    detail = _parse_certificate_detail(cert, certificate_arn)
 
     logger.debug(
-        "ACM: described certificate arn='%s' (status=%s, domain=%s).",
-        certificate_arn,
-        detail.status,
-        detail.domain_name,
+        "ACM: described certificate.",
+        extra={"arn": certificate_arn, "status": detail.status, "domain": detail.domain_name},
     )
     return detail
 
@@ -342,6 +437,8 @@ def list_certificates(
     max_items: int | None = None,
 ) -> list[ACMCertificateSummary]:
     """List certificates with optional status filter.
+
+    Spec reference: ``CertificateManager.ListCertificates``
 
     Automatically handles pagination to return all matching certificates
     up to *max_items* (or all if *max_items* is ``None``).
@@ -382,7 +479,8 @@ def list_certificates(
                 summaries.append(summary)
                 if max_items is not None and len(summaries) >= max_items:
                     logger.debug(
-                        "ACM: reached max_items=%d while listing certificates.", max_items
+                        "ACM: reached max_items while listing certificates.",
+                        extra={"max_items": max_items},
                     )
                     return summaries
     except botocore.exceptions.ClientError as exc:
@@ -390,13 +488,43 @@ def list_certificates(
             f"ACM list_certificates failed: [{_boto_error_code(exc)}] {_boto_error_message(exc)}"
         ) from exc
 
-    logger.info("ACM: listed %d certificate(s).", len(summaries))
+    logger.info("ACM: listed certificates.", extra={"count": len(summaries)})
     return summaries
 
 
 # =============================================================================
 # Public ACM: export_certificate
 # =============================================================================
+
+
+def _parse_export_response(response: JsonDict, certificate_arn: str) -> CertificateBundle:
+    """Validate and assemble a ``CertificateBundle`` from an ``ExportCertificate`` response.
+
+    Raises:
+        ACMExportError: If the response is missing required PEM material.
+    """
+    cert_pem_str: str = response.get("Certificate", "")
+    key_pem_str: str = response.get("PrivateKey", "")
+    chain_pem_str: str = response.get("CertificateChain", "")
+
+    if not cert_pem_str:
+        raise ACMExportError(f"ACM export returned empty certificate for '{certificate_arn}'.")
+    if not key_pem_str:
+        raise ACMExportError(f"ACM export returned empty private key for '{certificate_arn}'.")
+
+    # ACM returns the private key already PEM-encoded (decrypted by the
+    # service using the passphrase we provided).  We can use it directly.
+    cert_pem = cert_pem_str.encode("utf-8")
+    key_pem = key_pem_str.encode("utf-8")
+    chain_pem = chain_pem_str.encode("utf-8") if chain_pem_str else None
+
+    short_id = arn_short_id(certificate_arn)
+    return cu.assemble_bundle(
+        cert_pem=cert_pem,
+        private_key_pem=key_pem,
+        chain_pem=chain_pem,
+        source_id=short_id,
+    )
 
 
 def export_certificate(
@@ -406,13 +534,18 @@ def export_certificate(
 ) -> CertificateBundle:
     """Export a certificate and its private key from ACM.
 
+    Spec reference: ``CertificateManager.ExportCertificate``
+
     ACM encrypts the private key with the provided *passphrase* before
     returning it.  This function decrypts the key and assembles a
     ``CertificateBundle``.
 
     Note:
-        Only certificates with exportable private keys (e.g. those
-        imported into ACM or issued by ACM Private CA) can be exported.
+        As of June 17, 2025, ACM public certificates can also be
+        exported.  Public certificates created before that date cannot
+        be exported.  Private CA certificates have always been
+        exportable.  The passphrase must be 4-128 ASCII characters
+        (excluding ``#``, ``$``, ``%``).
 
     Args:
         acm_cfg: The ``acm`` section of the application config.
@@ -444,34 +577,15 @@ def export_certificate(
             f"[{code}] {_boto_error_message(exc)}"
         ) from exc
 
-    cert_pem_str: str = response.get("Certificate", "")
-    key_pem_str: str = response.get("PrivateKey", "")
-    chain_pem_str: str = response.get("CertificateChain", "")
-
-    if not cert_pem_str:
-        raise ACMExportError(f"ACM export returned empty certificate for '{certificate_arn}'.")
-    if not key_pem_str:
-        raise ACMExportError(f"ACM export returned empty private key for '{certificate_arn}'.")
-
-    # ACM returns the private key already PEM-encoded (decrypted by the
-    # service using the passphrase we provided).  We can use it directly.
-    cert_pem = cert_pem_str.encode("utf-8")
-    key_pem = key_pem_str.encode("utf-8")
-    chain_pem = chain_pem_str.encode("utf-8") if chain_pem_str else None
-
-    short_id = arn_short_id(certificate_arn)
-    bundle = cu.assemble_bundle(
-        cert_pem=cert_pem,
-        private_key_pem=key_pem,
-        chain_pem=chain_pem,
-        source_id=short_id,
-    )
+    bundle = _parse_export_response(response, certificate_arn)
 
     logger.info(
-        "ACM: exported certificate arn='%s' (CN=%s, serial=%s).",
-        certificate_arn,
-        bundle.common_name,
-        bundle.serial_number,
+        "ACM: exported certificate.",
+        extra={
+            "arn": certificate_arn,
+            "common_name": bundle.common_name,
+            "serial": bundle.serial_number,
+        },
     )
     return bundle
 
@@ -486,6 +600,10 @@ def delete_certificate(
     certificate_arn: str,
 ) -> None:
     """Delete a certificate from ACM.
+
+    Spec reference: ``CertificateManager.DeleteCertificate``
+    The certificate must not be associated with any AWS resource
+    (``ResourceInUseException``).
 
     Args:
         acm_cfg: The ``acm`` section of the application config.
@@ -504,7 +622,7 @@ def delete_certificate(
             f"[{code}] {_boto_error_message(exc)}"
         ) from exc
 
-    logger.info("ACM: deleted certificate arn='%s'.", certificate_arn)
+    logger.info("ACM: deleted certificate.", extra={"arn": certificate_arn})
 
 
 # =============================================================================
@@ -518,8 +636,12 @@ def renew_certificate(
 ) -> None:
     """Trigger renewal of an eligible managed certificate.
 
+    Spec reference: ``CertificateManager.RenewCertificate``
+
     Only certificates that are eligible for managed renewal (i.e. those
     originally requested through ACM) can be renewed via this API.
+    ACM begins auto-renewal 60 days before expiry for DNS-validated
+    certificates associated with at least one AWS resource.
 
     Args:
         acm_cfg: The ``acm`` section of the application config.
@@ -538,7 +660,7 @@ def renew_certificate(
             f"[{code}] {_boto_error_message(exc)}"
         ) from exc
 
-    logger.info("ACM: triggered renewal for certificate arn='%s'.", certificate_arn)
+    logger.info("ACM: triggered renewal for certificate.", extra={"arn": certificate_arn})
 
 
 # =============================================================================
@@ -552,8 +674,13 @@ def get_validation_records(
 ) -> list[ACMValidationRecord]:
     """Extract DNS/email validation records from a pending certificate.
 
+    Spec reference: ``CertificateManager.DescribeCertificate`` ->
+    ``DomainValidationOptions[].ResourceRecord``
+
     Useful for programmatically creating Route 53 records or notifying
-    administrators of the email validation addresses.
+    administrators of the email validation addresses.  For DNS
+    validation, the CNAME record must remain present for the lifetime
+    of the certificate to enable managed automatic renewal.
 
     Args:
         acm_cfg: The ``acm`` section of the application config.
@@ -596,9 +723,8 @@ def get_validation_records(
         records.append(record)
 
     logger.info(
-        "ACM: retrieved %d validation record(s) for arn='%s'.",
-        len(records),
-        certificate_arn,
+        "ACM: retrieved validation records.",
+        extra={"count": len(records), "arn": certificate_arn},
     )
     return records
 
@@ -606,6 +732,41 @@ def get_validation_records(
 # =============================================================================
 # Public ACM: wait_for_issuance
 # =============================================================================
+
+
+def _resolve_polling_params(
+    acm_cfg: JsonDict,
+    interval_seconds: int | None,
+    max_wait_seconds: int | None,
+) -> tuple[int, int]:
+    """Return ``(interval, max_wait)`` from explicit overrides or config defaults."""
+    polling_cfg: JsonDict = acm_cfg.get("polling", {})
+    interval = (
+        interval_seconds
+        if interval_seconds is not None
+        else int(polling_cfg.get("interval_seconds", 10))
+    )
+    max_wait = (
+        max_wait_seconds
+        if max_wait_seconds is not None
+        else int(polling_cfg.get("max_wait_seconds", 600))
+    )
+    return interval, max_wait
+
+
+def _check_terminal_status(
+    detail: ACMCertificateDetail,
+    certificate_arn: str,
+    elapsed: float,
+) -> None:
+    """Raise ``ACMValidationError`` if the certificate reached a non-issued terminal status."""
+    status = detail.status
+    if status in _TERMINAL_STATUSES and status != "ISSUED":
+        reason = detail.failure_reason or "no failure reason provided"
+        raise ACMValidationError(
+            f"Certificate '{certificate_arn}' reached terminal status "
+            f"'{status}' after {elapsed:.1f}s: {reason}."
+        )
 
 
 def wait_for_issuance(
@@ -631,57 +792,44 @@ def wait_for_issuance(
         ACMValidationError: If the certificate reaches a failure state or
             the timeout is exceeded.
     """
-    polling_cfg: JsonDict = acm_cfg.get("polling", {})
-    interval = (
-        interval_seconds
-        if interval_seconds is not None
-        else int(polling_cfg.get("interval_seconds", 10))
-    )
-    max_wait = (
-        max_wait_seconds
-        if max_wait_seconds is not None
-        else int(polling_cfg.get("max_wait_seconds", 600))
-    )
-
+    interval, max_wait = _resolve_polling_params(acm_cfg, interval_seconds, max_wait_seconds)
     short_id = arn_short_id(certificate_arn)
     logger.info(
-        "ACM: waiting for certificate '%s' to be issued (interval=%ds, timeout=%ds).",
-        short_id,
-        interval,
-        max_wait,
+        "ACM: waiting for certificate to be issued.",
+        extra={"short_id": short_id, "interval_seconds": interval, "timeout_seconds": max_wait},
     )
 
-    elapsed = 0
+    deadline = time.monotonic() + max_wait
     last_status = "UNKNOWN"
-    while elapsed < max_wait:
+    while True:
+        elapsed = max_wait - (deadline - time.monotonic())
         detail = describe_certificate(acm_cfg, certificate_arn)
         last_status = detail.status
 
         if last_status == "ISSUED":
             logger.info(
-                "ACM: certificate '%s' is now ISSUED (waited %ds).",
-                short_id,
-                elapsed,
+                "ACM: certificate is now ISSUED.",
+                extra={"short_id": short_id, "elapsed_seconds": round(elapsed, 1)},
             )
             return detail
 
-        if last_status in _TERMINAL_STATUSES and last_status != "ISSUED":
-            reason = detail.failure_reason or "no failure reason provided"
-            raise ACMValidationError(
-                f"Certificate '{certificate_arn}' reached terminal status "
-                f"'{last_status}' after {elapsed}s: {reason}."
-            )
+        _check_terminal_status(detail, certificate_arn, elapsed)
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
 
         logger.debug(
-            "ACM: certificate '%s' status='%s', waiting %ds (elapsed=%ds/%ds).",
-            short_id,
-            last_status,
-            interval,
-            elapsed,
-            max_wait,
+            "ACM: certificate polling.",
+            extra={
+                "short_id": short_id,
+                "status": last_status,
+                "interval_seconds": interval,
+                "elapsed_seconds": round(elapsed, 1),
+                "max_wait_seconds": max_wait,
+            },
         )
-        time.sleep(interval)
-        elapsed += interval
+        time.sleep(min(interval, remaining))
 
     raise ACMValidationError(
         f"Timed out after {max_wait}s waiting for certificate "
@@ -692,6 +840,53 @@ def wait_for_issuance(
 # =============================================================================
 # Private CA: issue_private_certificate
 # =============================================================================
+
+
+def _resolve_private_ca_params(
+    acm_cfg: JsonDict,
+    csr_pem: str,
+    ca_arn: str | None,
+    signing_algorithm: str | None,
+    validity_days: int | None,
+    template_arn: str | None,
+    idempotency_token: str | None,
+) -> tuple[JsonDict, str, str, int]:
+    """Resolve effective values and build the API parameter dict for ``IssueCertificate``.
+
+    Returns:
+        A tuple of ``(params, effective_ca_arn, effective_signing, effective_validity)``.
+
+    Raises:
+        ACMPrivateCAError: If the CA ARN is not configured.
+    """
+    pca_cfg: JsonDict = acm_cfg.get("private_ca", {})
+    effective_ca_arn = ca_arn or pca_cfg.get("ca_arn", "")
+    effective_signing = signing_algorithm or pca_cfg.get("signing_algorithm", "SHA256WITHRSA")
+    effective_validity = (
+        validity_days if validity_days is not None else int(pca_cfg.get("validity_days", 365))
+    )
+    effective_template = template_arn or pca_cfg.get("template_arn", "")
+
+    if not effective_ca_arn:
+        raise ACMPrivateCAError(_PRIVATE_CA_ARN_REQUIRED_MSG)
+
+    params: JsonDict = {
+        "CertificateAuthorityArn": effective_ca_arn,
+        "Csr": csr_pem.encode("utf-8") if isinstance(csr_pem, str) else csr_pem,
+        "SigningAlgorithm": effective_signing,
+        "Validity": {
+            "Value": effective_validity,
+            "Type": "DAYS",
+        },
+    }
+
+    if effective_template:
+        params["TemplateArn"] = effective_template
+
+    if idempotency_token:
+        params["IdempotencyToken"] = idempotency_token
+
+    return params, effective_ca_arn, effective_signing, effective_validity
 
 
 def issue_private_certificate(
@@ -723,35 +918,15 @@ def issue_private_certificate(
         ACMPrivateCAError: If the issue call fails or the CA ARN is not
             configured.
     """
-    pca_cfg: JsonDict = acm_cfg.get("private_ca", {})
-    effective_ca_arn = ca_arn or pca_cfg.get("ca_arn", "")
-    effective_signing = signing_algorithm or pca_cfg.get("signing_algorithm", "SHA256WITHRSA")
-    effective_validity = (
-        validity_days if validity_days is not None else int(pca_cfg.get("validity_days", 365))
+    params, effective_ca_arn, effective_signing, effective_validity = _resolve_private_ca_params(
+        acm_cfg,
+        csr_pem,
+        ca_arn,
+        signing_algorithm,
+        validity_days,
+        template_arn,
+        idempotency_token,
     )
-    effective_template = template_arn or pca_cfg.get("template_arn", "")
-
-    if not effective_ca_arn:
-        raise ACMPrivateCAError(
-            "Private CA ARN is required.  Set acm.private_ca.ca_arn in the "
-            "config or pass ca_arn explicitly."
-        )
-
-    params: JsonDict = {
-        "CertificateAuthorityArn": effective_ca_arn,
-        "Csr": csr_pem.encode("utf-8") if isinstance(csr_pem, str) else csr_pem,
-        "SigningAlgorithm": effective_signing,
-        "Validity": {
-            "Value": effective_validity,
-            "Type": "DAYS",
-        },
-    }
-
-    if effective_template:
-        params["TemplateArn"] = effective_template
-
-    if idempotency_token:
-        params["IdempotencyToken"] = idempotency_token
 
     pca_client = _build_acm_pca_client(acm_cfg)
     try:
@@ -763,13 +938,20 @@ def issue_private_certificate(
             f"[{code}] {_boto_error_message(exc)}"
         ) from exc
 
-    cert_arn: str = response["CertificateArn"]
+    cert_arn = response.get("CertificateArn")
+    if not cert_arn:
+        raise ACMPrivateCAError(
+            f"ACM-PCA issue_certificate response missing 'CertificateArn' "
+            f"for CA '{effective_ca_arn}'."
+        )
     logger.info(
-        "ACM-PCA: issued certificate arn='%s' (ca='%s', algo=%s, validity=%dd).",
-        cert_arn,
-        effective_ca_arn,
-        effective_signing,
-        effective_validity,
+        "ACM-PCA: issued certificate.",
+        extra={
+            "arn": cert_arn,
+            "ca_arn": effective_ca_arn,
+            "algorithm": effective_signing,
+            "validity_days": effective_validity,
+        },
     )
     return cert_arn
 
@@ -803,10 +985,7 @@ def get_private_certificate(
     effective_ca_arn = ca_arn or pca_cfg.get("ca_arn", "")
 
     if not effective_ca_arn:
-        raise ACMPrivateCAError(
-            "Private CA ARN is required.  Set acm.private_ca.ca_arn in the "
-            "config or pass ca_arn explicitly."
-        )
+        raise ACMPrivateCAError(_PRIVATE_CA_ARN_REQUIRED_MSG)
 
     pca_client = _build_acm_pca_client(acm_cfg)
     try:
@@ -835,9 +1014,8 @@ def get_private_certificate(
         )
 
     logger.info(
-        "ACM-PCA: retrieved certificate arn='%s' (ca='%s').",
-        certificate_arn,
-        effective_ca_arn,
+        "ACM-PCA: retrieved certificate.",
+        extra={"arn": certificate_arn, "ca_arn": effective_ca_arn},
     )
     return cert_pem, chain_pem
 
@@ -874,10 +1052,7 @@ def revoke_private_certificate(
     effective_ca_arn = ca_arn or pca_cfg.get("ca_arn", "")
 
     if not effective_ca_arn:
-        raise ACMPrivateCAError(
-            "Private CA ARN is required.  Set acm.private_ca.ca_arn in the "
-            "config or pass ca_arn explicitly."
-        )
+        raise ACMPrivateCAError(_PRIVATE_CA_ARN_REQUIRED_MSG)
 
     pca_client = _build_acm_pca_client(acm_cfg)
     try:
@@ -894,16 +1069,41 @@ def revoke_private_certificate(
         ) from exc
 
     logger.info(
-        "ACM-PCA: revoked certificate arn='%s' (serial=%s, reason=%s).",
-        certificate_arn,
-        certificate_serial,
-        revocation_reason,
+        "ACM-PCA: revoked certificate.",
+        extra={"arn": certificate_arn, "serial": certificate_serial, "reason": revocation_reason},
     )
 
 
 # =============================================================================
 # Private CA: list_private_certificates
 # =============================================================================
+
+
+def _matches_private_ca(item: JsonDict, effective_ca_arn: str, acm_client_obj: Any) -> bool:
+    """Return ``True`` if *item* was issued by the private CA identified by *effective_ca_arn*.
+
+    Checks the ``CertificateAuthorityArn`` field in the summary first; when
+    absent (older API responses) it falls back to a ``describe_certificate``
+    call.
+    """
+    if item.get("Type") != "PRIVATE":
+        return False
+
+    item_ca = item.get("CertificateAuthorityArn")
+    if item_ca:
+        return item_ca == effective_ca_arn
+
+    # Fallback: describe_certificate for authoritative CA ARN check.
+    try:
+        detail = acm_client_obj.describe_certificate(
+            CertificateArn=item["CertificateArn"],
+        )
+        cert_detail = detail.get("Certificate", {})
+        return cert_detail.get("CertificateAuthorityArn") == effective_ca_arn
+    except botocore.exceptions.ClientError:
+        # If we cannot verify the CA, skip the certificate
+        # rather than returning an unverified result.
+        return False
 
 
 def list_private_certificates(
@@ -933,10 +1133,7 @@ def list_private_certificates(
     effective_ca_arn = ca_arn or pca_cfg.get("ca_arn", "")
 
     if not effective_ca_arn:
-        raise ACMPrivateCAError(
-            "Private CA ARN is required.  Set acm.private_ca.ca_arn in the "
-            "config or pass ca_arn explicitly."
-        )
+        raise ACMPrivateCAError(_PRIVATE_CA_ARN_REQUIRED_MSG)
 
     client = _build_acm_client(acm_cfg)
     params: JsonDict = {
@@ -951,29 +1148,8 @@ def list_private_certificates(
         page_iterator = paginator.paginate(**params)
         for page in page_iterator:
             for item in page.get("CertificateSummaryList", []):
-                # Filter to certificates issued by the target private CA.
-                if item.get("Type") != "PRIVATE":
+                if not _matches_private_ca(item, effective_ca_arn, client):
                     continue
-                # When the summary includes CertificateAuthorityArn, use it
-                # to scope results to the requested CA.  If the field is
-                # absent (older API responses) we fall back to a
-                # describe_certificate call for an authoritative check.
-                item_ca = item.get("CertificateAuthorityArn")
-                if item_ca:
-                    if item_ca != effective_ca_arn:
-                        continue
-                else:
-                    try:
-                        detail = client.describe_certificate(
-                            CertificateArn=item["CertificateArn"],
-                        )
-                        cert_detail = detail.get("Certificate", {})
-                        if cert_detail.get("CertificateAuthorityArn") != effective_ca_arn:
-                            continue
-                    except botocore.exceptions.ClientError:
-                        # If we cannot verify the CA, skip the certificate
-                        # rather than returning an unverified result.
-                        continue
                 results.append(item)
                 if max_items is not None and len(results) >= max_items:
                     return results
@@ -985,9 +1161,8 @@ def list_private_certificates(
         ) from exc
 
     logger.info(
-        "ACM-PCA: listed %d private certificate(s) (ca='%s').",
-        len(results),
-        effective_ca_arn,
+        "ACM-PCA: listed private certificates.",
+        extra={"count": len(results), "ca_arn": effective_ca_arn},
     )
     return results
 
@@ -1027,8 +1202,7 @@ def export_and_persist(
 
     written = cu.persist_bundle(bundle, output_cfg, vault_client=vault_client)
     logger.info(
-        "ACM: exported and persisted certificate arn='%s' -> %s.",
-        certificate_arn,
-        written,
+        "ACM: exported and persisted certificate.",
+        extra={"arn": certificate_arn, "written": written},
     )
     return written

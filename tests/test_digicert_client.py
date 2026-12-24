@@ -10,7 +10,17 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from certmesh.digicert_client import (
+from certmesh.exceptions import (
+    DigiCertAPIError,
+    DigiCertAuthenticationError,
+    DigiCertCertificateNotReadyError,
+    DigiCertDownloadError,
+    DigiCertError,
+    DigiCertOrderNotFoundError,
+    DigiCertPollingTimeoutError,
+    DigiCertRateLimitError,
+)
+from certmesh.providers.digicert_client import (
     DigiCertCertificateDetail,
     IssuedCertificateSummary,
     OrderRequest,
@@ -25,16 +35,6 @@ from certmesh.digicert_client import (
     order_and_await_certificate,
     revoke_certificate,
     search_certificates,
-)
-from certmesh.exceptions import (
-    DigiCertAPIError,
-    DigiCertAuthenticationError,
-    DigiCertCertificateNotReadyError,
-    DigiCertDownloadError,
-    DigiCertError,
-    DigiCertOrderNotFoundError,
-    DigiCertPollingTimeoutError,
-    DigiCertRateLimitError,
 )
 
 JsonDict = dict[str, Any]
@@ -92,7 +92,7 @@ def mock_session() -> MagicMock:
 @pytest.fixture()
 def _patch_build_session(mock_session: MagicMock) -> MagicMock:
     """Patch ``_build_session`` to return our mock session."""
-    with patch("certmesh.digicert_client._build_session", return_value=mock_session):
+    with patch("certmesh.providers.digicert_client._build_session", return_value=mock_session):
         yield mock_session
 
 
@@ -110,10 +110,14 @@ class TestOrderRequest:
         assert req.country == "US"
         assert req.product_name_id == "ssl_plus"
         assert req.validity_years == 1
+        assert req.validity_days is None
         assert req.signature_hash == "sha256"
         assert req.organization_id is None
         assert req.key_size == 4096
         assert req.comments == ""
+        assert req.payment_method == "balance"
+        assert req.skip_approval is True
+        assert req.dcv_method == ""
 
     def test_custom_values(self) -> None:
         req = OrderRequest(
@@ -177,23 +181,17 @@ class TestRaiseForDigicertError:
         with pytest.raises(DigiCertRateLimitError, match="rate limit"):
             _raise_for_digicert_error(resp)
 
-    def test_429_with_retry_after_logs_and_raises(self) -> None:
+    def test_429_uses_fixed_backoff_no_retry_after_header(self) -> None:
+        """DigiCert does NOT return Retry-After headers; we use a fixed 60s backoff."""
         resp = _make_response(
             status_code=429,
             text="Too Many Requests",
-            headers={"Retry-After": "2"},
         )
-        with pytest.raises(DigiCertRateLimitError):
+        with pytest.raises(DigiCertRateLimitError) as exc_info:
             _raise_for_digicert_error(resp)
-
-    def test_429_with_non_numeric_retry_after(self) -> None:
-        resp = _make_response(
-            status_code=429,
-            text="Too Many Requests",
-            headers={"Retry-After": "not-a-number"},
-        )
-        with pytest.raises(DigiCertRateLimitError):
-            _raise_for_digicert_error(resp)
+        assert exc_info.value.retry_after == "60"
+        assert exc_info.value.retry_after_seconds() == 60.0
+        assert "1000 req/3min" in str(exc_info.value)
 
     def test_500_raises_api_error(self) -> None:
         resp = _make_response(status_code=500, text="Internal Server Error")
@@ -344,6 +342,59 @@ class TestExtractPemFromZip:
         assert cert == CERT_PEM
         assert chain is not None
         assert extra in chain
+
+    def test_path_traversal_rejected(self) -> None:
+        """ZIP entries with path traversal ('..') are rejected."""
+        zip_bytes = _make_zip({"../../../evil.pem": CERT_PEM})
+        with pytest.raises(DigiCertDownloadError, match="unsafe path"):
+            _extract_pem_from_zip(zip_bytes)
+
+    def test_absolute_path_rejected(self) -> None:
+        """ZIP entries with absolute paths are rejected."""
+        zip_bytes = _make_zip({"/etc/passwd.pem": CERT_PEM})
+        with pytest.raises(DigiCertDownloadError, match="unsafe path"):
+            _extract_pem_from_zip(zip_bytes)
+
+    def test_oversized_entry_rejected(self) -> None:
+        """ZIP entries exceeding size limit are rejected."""
+        from certmesh.providers.digicert_client import _MAX_ZIP_ENTRY_SIZE
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
+            # Write an entry whose reported file_size exceeds the limit.
+            # We use ZIP_STORED so file_size == len(data).
+            zf.writestr("huge.pem", b"A" * (_MAX_ZIP_ENTRY_SIZE + 1))
+        zip_bytes = buf.getvalue()
+        with pytest.raises(DigiCertDownloadError, match="exceeds size limit"):
+            _extract_pem_from_zip(zip_bytes)
+
+
+# =============================================================================
+# _parse_json_response
+# =============================================================================
+
+
+class TestParseJsonResponse:
+    """Tests for the DigiCert JSON response parser."""
+
+    def test_valid_json(self) -> None:
+        from certmesh.providers.digicert_client import _parse_json_response
+
+        resp = MagicMock()
+        resp.json.return_value = {"id": 123}
+        assert _parse_json_response(resp) == {"id": 123}
+
+    def test_html_body_raises(self) -> None:
+        import requests
+
+        from certmesh.providers.digicert_client import _parse_json_response
+
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.text = "<html>Bad Gateway</html>"
+        resp.json.side_effect = requests.exceptions.JSONDecodeError("", "", 0)
+        with pytest.raises(DigiCertAPIError, match="invalid JSON"):
+            _parse_json_response(resp)
 
 
 # =============================================================================
@@ -936,10 +987,13 @@ class TestOrderAndAwaitCertificate:
         order_req = OrderRequest(common_name="test.example.com")
 
         with (
-            patch("certmesh.digicert_client.cu.generate_rsa_private_key") as mock_keygen,
-            patch("certmesh.digicert_client.cu.private_key_to_pem", return_value=private_key_pem),
-            patch("certmesh.digicert_client.cu.build_csr") as mock_csr,
-            patch("certmesh.digicert_client.cu.csr_to_pem", return_value="CSR-PEM"),
+            patch("certmesh.providers.digicert_client.cu.generate_rsa_private_key") as mock_keygen,
+            patch(
+                "certmesh.providers.digicert_client.cu.private_key_to_pem",
+                return_value=private_key_pem,
+            ),
+            patch("certmesh.providers.digicert_client.cu.build_csr") as mock_csr,
+            patch("certmesh.providers.digicert_client.cu.csr_to_pem", return_value="CSR-PEM"),
         ):
             mock_keygen.return_value = MagicMock()
             mock_csr.return_value = MagicMock()
@@ -975,11 +1029,14 @@ class TestOrderAndAwaitCertificate:
         order_req = OrderRequest(common_name="test.example.com")
 
         with (
-            patch("certmesh.digicert_client.cu.generate_rsa_private_key") as mock_keygen,
-            patch("certmesh.digicert_client.cu.private_key_to_pem", return_value=private_key_pem),
-            patch("certmesh.digicert_client.cu.build_csr"),
-            patch("certmesh.digicert_client.cu.csr_to_pem", return_value="CSR-PEM"),
-            patch("certmesh.digicert_client.time.sleep"),
+            patch("certmesh.providers.digicert_client.cu.generate_rsa_private_key") as mock_keygen,
+            patch(
+                "certmesh.providers.digicert_client.cu.private_key_to_pem",
+                return_value=private_key_pem,
+            ),
+            patch("certmesh.providers.digicert_client.cu.build_csr"),
+            patch("certmesh.providers.digicert_client.cu.csr_to_pem", return_value="CSR-PEM"),
+            patch("certmesh.providers.digicert_client.time.sleep"),
         ):
             mock_keygen.return_value = MagicMock()
 
@@ -1004,10 +1061,13 @@ class TestOrderAndAwaitCertificate:
         order_req = OrderRequest(common_name="test.com")
 
         with (
-            patch("certmesh.digicert_client.cu.generate_rsa_private_key") as mock_keygen,
-            patch("certmesh.digicert_client.cu.private_key_to_pem", return_value=private_key_pem),
-            patch("certmesh.digicert_client.cu.build_csr"),
-            patch("certmesh.digicert_client.cu.csr_to_pem", return_value="CSR-PEM"),
+            patch("certmesh.providers.digicert_client.cu.generate_rsa_private_key") as mock_keygen,
+            patch(
+                "certmesh.providers.digicert_client.cu.private_key_to_pem",
+                return_value=private_key_pem,
+            ),
+            patch("certmesh.providers.digicert_client.cu.build_csr"),
+            patch("certmesh.providers.digicert_client.cu.csr_to_pem", return_value="CSR-PEM"),
         ):
             mock_keygen.return_value = MagicMock()
 
@@ -1038,11 +1098,14 @@ class TestOrderAndAwaitCertificate:
         order_req = OrderRequest(common_name="test.com")
 
         with (
-            patch("certmesh.digicert_client.cu.generate_rsa_private_key") as mock_keygen,
-            patch("certmesh.digicert_client.cu.private_key_to_pem", return_value=private_key_pem),
-            patch("certmesh.digicert_client.cu.build_csr"),
-            patch("certmesh.digicert_client.cu.csr_to_pem", return_value="CSR-PEM"),
-            patch("certmesh.digicert_client.time.sleep"),
+            patch("certmesh.providers.digicert_client.cu.generate_rsa_private_key") as mock_keygen,
+            patch(
+                "certmesh.providers.digicert_client.cu.private_key_to_pem",
+                return_value=private_key_pem,
+            ),
+            patch("certmesh.providers.digicert_client.cu.build_csr"),
+            patch("certmesh.providers.digicert_client.cu.csr_to_pem", return_value="CSR-PEM"),
+            patch("certmesh.providers.digicert_client.time.sleep"),
         ):
             mock_keygen.return_value = MagicMock()
 
@@ -1064,10 +1127,13 @@ class TestOrderAndAwaitCertificate:
         order_req = OrderRequest(common_name="test.com")
 
         with (
-            patch("certmesh.digicert_client.cu.generate_rsa_private_key") as mock_keygen,
-            patch("certmesh.digicert_client.cu.private_key_to_pem", return_value=private_key_pem),
-            patch("certmesh.digicert_client.cu.build_csr"),
-            patch("certmesh.digicert_client.cu.csr_to_pem", return_value="CSR-PEM"),
+            patch("certmesh.providers.digicert_client.cu.generate_rsa_private_key") as mock_keygen,
+            patch(
+                "certmesh.providers.digicert_client.cu.private_key_to_pem",
+                return_value=private_key_pem,
+            ),
+            patch("certmesh.providers.digicert_client.cu.build_csr"),
+            patch("certmesh.providers.digicert_client.cu.csr_to_pem", return_value="CSR-PEM"),
         ):
             mock_keygen.return_value = MagicMock()
 
@@ -1104,10 +1170,13 @@ class TestOrderAndAwaitCertificate:
         )
 
         with (
-            patch("certmesh.digicert_client.cu.generate_rsa_private_key") as mock_keygen,
-            patch("certmesh.digicert_client.cu.private_key_to_pem", return_value=private_key_pem),
-            patch("certmesh.digicert_client.cu.build_csr"),
-            patch("certmesh.digicert_client.cu.csr_to_pem", return_value="CSR-PEM"),
+            patch("certmesh.providers.digicert_client.cu.generate_rsa_private_key") as mock_keygen,
+            patch(
+                "certmesh.providers.digicert_client.cu.private_key_to_pem",
+                return_value=private_key_pem,
+            ),
+            patch("certmesh.providers.digicert_client.cu.build_csr"),
+            patch("certmesh.providers.digicert_client.cu.csr_to_pem", return_value="CSR-PEM"),
         ):
             mock_keygen.return_value = MagicMock()
 
@@ -1118,6 +1187,12 @@ class TestOrderAndAwaitCertificate:
         assert body["certificate"]["dns_names"] == ["www.example.com"]
         assert body["organization"] == {"id": 9999}
         assert body["comments"] == "auto order"
+        # Spec compliance: order_validity replaces validity_years
+        assert "order_validity" in body
+        assert "validity_years" not in body
+        assert body["order_validity"] == {"years": 1}
+        assert body["skip_approval"] is True
+        assert body["payment_method"] == "balance"
 
 
 # =============================================================================
@@ -1148,7 +1223,8 @@ class TestRevokeCertificate:
 
         put_call = mock_session.put.call_args
         body = put_call.kwargs.get("json") or put_call[1].get("json", {})
-        assert body["reason"] == "key_compromise"
+        assert body["revocation_reason"] == "key_compromise"
+        assert body["skip_approval"] is True
         assert body["comments"] == "compromised key"
 
     @pytest.mark.usefixtures("_patch_build_session")
@@ -1232,8 +1308,7 @@ class TestRevokeCertificate:
         valid_reasons = [
             "unspecified",
             "key_compromise",
-            "ca_compromise",
-            "affiliation_changed",
+            "affiliation_change",
             "superseded",
             "cessation_of_operation",
         ]
@@ -1409,3 +1484,41 @@ class TestDataclasses:
         )
         with pytest.raises(AttributeError):
             detail.common_name = "other.com"  # type: ignore[misc]
+
+
+# =============================================================================
+# _parse_digicert_date — direct unit tests
+# =============================================================================
+
+
+class TestParseDigicertDate:
+    """Direct tests for the date parser (previously only tested indirectly)."""
+
+    def test_parse_valid_date(self) -> None:
+        from datetime import datetime, timezone
+
+        from certmesh.providers.digicert_client import _parse_digicert_date
+
+        result = _parse_digicert_date("2026-06-15")
+        assert result == datetime(2026, 6, 15, tzinfo=timezone.utc)
+        assert result.tzinfo is timezone.utc
+
+    def test_parse_invalid_format_raises(self) -> None:
+        from certmesh.providers.digicert_client import _parse_digicert_date
+
+        with pytest.raises(ValueError, match="does not match format"):
+            _parse_digicert_date("06-15-2026")
+
+    def test_parse_empty_string_raises(self) -> None:
+        from certmesh.providers.digicert_client import _parse_digicert_date
+
+        with pytest.raises(ValueError):
+            _parse_digicert_date("")
+
+    def test_parse_leap_year_date(self) -> None:
+        from datetime import datetime, timezone
+
+        from certmesh.providers.digicert_client import _parse_digicert_date
+
+        result = _parse_digicert_date("2028-02-29")
+        assert result == datetime(2028, 2, 29, tzinfo=timezone.utc)

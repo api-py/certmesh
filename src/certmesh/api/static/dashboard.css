@@ -1,0 +1,429 @@
+/* certmesh Dashboard Styles */
+
+/* ── CSS Custom Properties ─────────────────────────────────────────── */
+
+:root,
+[data-bs-theme="light"] {
+    --cm-bg: #f0f6ff;
+    --cm-navbar-bg: #ffffff;
+    --cm-navbar-shadow: 0 1px 3px rgba(96, 165, 250, 0.1);
+    --cm-card-bg: #ffffff;
+    --cm-card-shadow: 0 1px 3px rgba(0, 0, 0, 0.04);
+    --cm-card-hover-shadow: 0 4px 12px rgba(0, 0, 0, 0.08);
+    --cm-card-border: #e2e8f0;
+    --cm-footer-bg: #f0f6ff;
+    --cm-status-valid: #059669;
+    --cm-status-expiring: #d97706;
+    --cm-status-expired: #dc2626;
+    --cm-status-error: #64748b;
+    --cm-status-unknown: #94a3b8;
+    --cm-bar-critical: #ea580c;
+    --cm-bar-attention: #0891b2;
+    --cm-bar-warning: #d97706;
+    --cm-bar-healthy: #059669;
+    --cm-bar-expired: #dc2626;
+    --cm-login-gradient: linear-gradient(135deg, #dbeafe 0%, #bfdbfe 100%);
+    --cm-text-secondary: #64748b;
+    --cm-border-light: #e2e8f0;
+}
+
+[data-bs-theme="dark"] {
+    --cm-bg: #1a1d21;
+    --cm-navbar-bg: #212529;
+    --cm-navbar-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
+    --cm-card-bg: #2b3035;
+    --cm-card-shadow: 0 1px 3px rgba(0, 0, 0, 0.2);
+    --cm-card-hover-shadow: 0 4px 12px rgba(0, 0, 0, 0.4);
+    --cm-card-border: #3a3f44;
+    --cm-footer-bg: #212529;
+    --cm-status-valid: #34d399;
+    --cm-status-expiring: #fbbf24;
+    --cm-status-expired: #f87171;
+    --cm-status-error: #94a3b8;
+    --cm-status-unknown: #6c757d;
+    --cm-bar-critical: #fb923c;
+    --cm-bar-attention: #22d3ee;
+    --cm-bar-warning: #fbbf24;
+    --cm-bar-healthy: #34d399;
+    --cm-bar-expired: #f87171;
+    --cm-login-gradient: linear-gradient(135deg, #4a5568 0%, #2d3748 100%);
+    --cm-text-secondary: #94a3b8;
+    --cm-border-light: #3a3f44;
+}
+
+body {
+    background-color: var(--cm-bg);
+    display: flex;
+    flex-direction: column;
+    min-height: 100vh;
+    font-family: "Inter", system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+
+/* ── Navbar ────────────────────────────────────────────────────────── */
+
+.cm-navbar {
+    background-color: var(--cm-navbar-bg);
+    box-shadow: var(--cm-navbar-shadow);
+    z-index: 1030;
+}
+
+.cm-navbar .navbar-brand {
+    font-size: 1.25rem;
+    letter-spacing: -0.02em;
+}
+
+/* ── Summary Cards ─────────────────────────────────────────────────── */
+
+.cm-summary-card {
+    background-color: var(--cm-card-bg);
+    box-shadow: var(--cm-card-shadow);
+    border: 1px solid var(--cm-card-border);
+    border-radius: 0.75rem;
+    transition: box-shadow 0.2s ease, transform 0.2s ease;
+}
+
+.cm-summary-card:hover {
+    box-shadow: var(--cm-card-hover-shadow);
+    transform: translateY(-1px);
+}
+
+.cm-card-subtitle {
+    font-size: 0.8rem;
+    font-weight: 500;
+    color: var(--cm-text-secondary);
+}
+
+.cm-count {
+    font-size: 1.75rem;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+}
+
+.cm-card-total {
+    border-top: 2px solid #60a5fa;
+}
+
+.cm-card-expiring {
+    border-top: 2px solid var(--cm-status-expiring);
+}
+
+.cm-card-expired {
+    border-top: 2px solid var(--cm-status-expired);
+}
+
+.cm-card-errors {
+    border-top: 2px solid var(--cm-status-error);
+}
+
+/* ── Timeline ──────────────────────────────────────────────────────── */
+
+.cm-timeline-bars {
+    display: flex;
+    flex-direction: column;
+    gap: 0.75rem;
+}
+
+.cm-timeline-row {
+    display: flex;
+    align-items: center;
+    gap: 1rem;
+}
+
+.cm-timeline-label {
+    min-width: 120px;
+    font-size: 0.875rem;
+    font-weight: 500;
+    text-align: right;
+    white-space: nowrap;
+}
+
+.cm-timeline-bar {
+    transition: width 0.6s ease;
+    min-width: 0;
+    font-size: 0.75rem;
+    line-height: 1.5rem;
+}
+
+.cm-bar-critical {
+    background-color: var(--cm-bar-critical);
+    opacity: 0.85;
+}
+
+.cm-bar-attention {
+    background-color: var(--cm-bar-attention);
+    opacity: 0.85;
+}
+
+.cm-bar-warning {
+    background-color: var(--cm-bar-warning);
+    opacity: 0.85;
+}
+
+.cm-bar-healthy {
+    background-color: var(--cm-bar-healthy);
+    opacity: 0.85;
+}
+
+.cm-bar-expired {
+    background-color: var(--cm-bar-expired);
+    opacity: 0.85;
+}
+
+.progress {
+    height: 1.5rem;
+    border-radius: 0.5rem;
+}
+
+/* ── Certificate Table ─────────────────────────────────────────────── */
+
+.cm-cert-table th {
+    font-size: 0.8rem;
+    letter-spacing: 0.02em;
+    font-weight: 500;
+    color: var(--cm-text-secondary);
+    border-bottom: 1px solid var(--cm-border-light);
+    white-space: nowrap;
+    padding: 0.75rem 1rem;
+}
+
+.cm-cert-table td {
+    padding: 0.75rem 1rem;
+    vertical-align: middle;
+}
+
+.cm-cert-table tbody tr {
+    transition: background-color 0.15s ease;
+}
+
+/* ── Status Badges ─────────────────────────────────────────────────── */
+
+.cm-status {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.375rem;
+    padding: 0.25rem 0.625rem;
+    border-radius: 1rem;
+    font-size: 0.75rem;
+    font-weight: 500;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+}
+
+.cm-status-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    display: inline-block;
+    flex-shrink: 0;
+}
+
+.cm-status-valid .cm-status-dot { background-color: var(--cm-status-valid); }
+.cm-status-valid { color: #047857; background-color: rgba(5, 150, 105, 0.08); }
+
+.cm-status-expiring .cm-status-dot { background-color: var(--cm-status-expiring); }
+.cm-status-expiring { color: #92400e; background-color: rgba(217, 119, 6, 0.08); }
+
+.cm-status-expired .cm-status-dot { background-color: var(--cm-status-expired); }
+.cm-status-expired { color: #991b1b; background-color: rgba(220, 38, 38, 0.06); }
+
+.cm-status-error .cm-status-dot { background-color: var(--cm-status-error); }
+.cm-status-error { color: var(--cm-status-error); background-color: rgba(100, 116, 139, 0.08); }
+
+.cm-status-unknown .cm-status-dot { background-color: var(--cm-status-unknown); }
+.cm-status-unknown { color: var(--cm-status-unknown); background-color: rgba(148, 163, 184, 0.08); }
+
+/* ── Provider Badges ───────────────────────────────────────────────── */
+
+.cm-provider-badge {
+    font-size: 0.7rem;
+    padding: 0.2rem 0.5rem;
+    border-radius: 0.375rem;
+    font-weight: 500;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+}
+
+/* ── Login Page ────────────────────────────────────────────────────── */
+
+.cm-login-card {
+    border: 1px solid var(--cm-card-border);
+    border-radius: 0.75rem;
+}
+
+.min-vh-75 {
+    min-height: 75vh;
+}
+
+/* ── Footer ────────────────────────────────────────────────────────── */
+
+.cm-footer {
+    background-color: var(--cm-footer-bg);
+    margin-top: auto;
+}
+
+/* ── Action Buttons ────────────────────────────────────────────────── */
+
+.cm-action-btn {
+    padding: 0.25rem 0.5rem;
+    font-size: 0.75rem;
+    border-radius: 0.375rem;
+}
+
+/* ── Responsive ────────────────────────────────────────────────────── */
+
+@media (max-width: 767.98px) {
+    .cm-timeline-label {
+        min-width: 80px;
+        font-size: 0.75rem;
+    }
+
+    .cm-count {
+        font-size: 1.5rem;
+    }
+
+    .cm-card-icon {
+        font-size: 1.25rem;
+    }
+
+    .cm-cert-table {
+        font-size: 0.85rem;
+    }
+
+    .cm-cert-table th,
+    .cm-cert-table td {
+        padding: 0.5rem;
+    }
+}
+
+@media (max-width: 575.98px) {
+    .cm-timeline-row {
+        flex-direction: column;
+        align-items: stretch;
+        gap: 0.25rem;
+    }
+
+    .cm-timeline-label {
+        text-align: left;
+        min-width: auto;
+    }
+}
+
+/* ── Animations ────────────────────────────────────────────────────── */
+
+@keyframes cm-fade-in {
+    from { opacity: 0; transform: translateY(8px); }
+    to { opacity: 1; transform: translateY(0); }
+}
+
+.cm-summary-card,
+.card {
+    animation: cm-fade-in 0.3s ease forwards;
+}
+
+/* ── Log Viewer ────────────────────────────────────────────────────── */
+
+.cm-log-container {
+    max-height: 600px;
+    overflow-y: auto;
+    font-family: "SFMono-Regular", "Menlo", "Consolas", "Liberation Mono", monospace;
+    font-size: 0.8rem;
+}
+
+.cm-log-table th {
+    font-size: 0.75rem;
+    font-weight: 500;
+    color: var(--cm-text-secondary);
+    padding: 0.4rem 0.75rem;
+    white-space: nowrap;
+    background-color: var(--cm-card-bg);
+}
+
+.cm-log-table td {
+    padding: 0.25rem 0.75rem;
+    vertical-align: top;
+    border-bottom: 1px solid var(--cm-border-light);
+}
+
+.cm-log-ts {
+    white-space: nowrap;
+}
+
+.cm-log-msg {
+    word-break: break-word;
+}
+
+.cm-log-level {
+    font-size: 0.65rem;
+    padding: 0.15rem 0.4rem;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.02em;
+}
+
+.cm-level-debug { background-color: rgba(148, 163, 184, 0.15); color: var(--cm-text-secondary); }
+.cm-level-info { background-color: rgba(59, 130, 246, 0.15); color: #3b82f6; }
+.cm-level-warning { background-color: rgba(217, 119, 6, 0.15); color: #d97706; }
+.cm-level-error { background-color: rgba(220, 38, 38, 0.15); color: #dc2626; }
+.cm-level-critical { background-color: rgba(220, 38, 38, 0.3); color: #dc2626; font-weight: 700; }
+
+/* ── Certificate Detail ───────────────────────────────────────────── */
+
+.cm-cert-row:hover td {
+    background-color: rgba(59, 130, 246, 0.04);
+}
+
+/* ── Toast ─────────────────────────────────────────────────────────── */
+
+.cm-toast-success { border-left: 4px solid var(--cm-status-valid); }
+.cm-toast-error { border-left: 4px solid var(--cm-status-expired); }
+.cm-toast-warning { border-left: 4px solid var(--cm-status-expiring); }
+
+/* ── Live Logs Panel ──────────────────────────────────────────────── */
+
+.cm-log-terminal {
+    min-height: 300px;
+    height: 400px;
+    max-height: 500px;
+    overflow: hidden;
+}
+
+.cm-log-terminal .xterm {
+    padding: 8px;
+}
+
+.cm-log-status {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+}
+
+.cm-dot-connected {
+    background-color: var(--cm-status-valid) !important;
+}
+
+.cm-dot-reconnecting {
+    background-color: var(--cm-status-expiring) !important;
+    animation: cm-pulse 1s ease-in-out infinite;
+}
+
+.cm-dot-disconnected {
+    background-color: #6c757d !important;
+}
+
+@keyframes cm-pulse {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.3; }
+}
+
+.cm-collapse-icon {
+    transition: transform 0.2s ease;
+    font-size: 0.8em;
+}
+
+[aria-expanded="true"] .cm-collapse-icon {
+    transform: rotate(180deg);
+}
+
+#logControls {
+    transition: opacity 0.2s ease;
+}

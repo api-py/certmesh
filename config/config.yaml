@@ -1,141 +1,170 @@
-# =============================================================================
-# certmesh configuration
+# Canonical configuration defaults for certmesh.
 #
-# All runtime parameters are sourced from this file.  Sensitive credentials
-# are NEVER stored here; they are read from HashiCorp Vault or CM_*
-# environment variables.
-# =============================================================================
+# For CLI and standalone deployments, edit this file or pass --config PATH.
+# For Kubernetes/Helm deployments, see helm/certmesh/values.yaml which
+# generates a ConfigMap that overrides this file at deploy time.
+#
+# Precedence (lowest -> highest): this file < --config PATH < CM_* env vars
 
 vault:
-  url: "https://vault.example.com"
-  auth_method: "approle"
+  url: ""                                # Vault server URL (CM_VAULT_URL)
+  auth_method: "approle"                 # Authentication method: approle, ldap, aws_iam (CM_VAULT_AUTH_METHOD)
+  tls_verify: true                       # Verify Vault TLS certificate (CM_VAULT_TLS_VERIFY)
+  timeout_seconds: 30                    # HTTP timeout for Vault requests (CM_VAULT_TIMEOUT)
 
   approle:
-    role_id_env: "CM_VAULT_ROLE_ID"
-    secret_id_env: "CM_VAULT_SECRET_ID"
+    role_id_env: "CM_VAULT_ROLE_ID"      # Env var name containing the AppRole role ID
+    secret_id_env: "CM_VAULT_SECRET_ID"  # Env var name containing the AppRole secret ID
 
   ldap:
-    username_env: "CM_VAULT_LDAP_USERNAME"
-    password_env: "CM_VAULT_LDAP_PASSWORD"
-    mount_point: "ldap"
+    username_env: "CM_VAULT_LDAP_USERNAME"   # Env var name containing the LDAP username
+    password_env: "CM_VAULT_LDAP_PASSWORD"   # Env var name containing the LDAP password
+    mount_point: "ldap"                      # Vault LDAP auth mount point (CM_VAULT_LDAP_MOUNT_POINT)
 
   aws_iam:
-    role: "certmesh"
-    mount_point: "aws"
+    role: ""                             # IAM role for Vault AWS auth (CM_VAULT_AWS_ROLE)
+    mount_point: "aws"                   # Vault AWS auth mount point (CM_VAULT_AWS_MOUNT_POINT)
+    region: null                         # AWS region for STS calls (CM_VAULT_AWS_REGION)
+    header_value: null                   # X-Vault-AWS-IAM-Server-ID header (CM_VAULT_AWS_HEADER_VALUE)
+
+  kv_version: 2                          # Vault KV secrets engine version: 1 or 2 (CM_VAULT_KV_VERSION)
 
   pki:
-    mount_point: "pki"
-    role_name: "certmesh-issuer"
-    ttl: "8760h"
+    mount_point: "pki"                   # Vault PKI mount point (CM_VAULT_PKI_MOUNT)
+    role_name: ""                        # PKI role name for certificate issuance (CM_VAULT_PKI_ROLE)
+    ttl: "8760h"                         # Default certificate TTL (CM_VAULT_PKI_TTL)
+    max_ttl: ""                          # Maximum allowed TTL
 
   paths:
-    digicert_api_key: "secret/certmesh/digicert/api_key"
-    venafi_credentials: "secret/certmesh/venafi/credentials"
-
-  tls_verify: true
-  timeout_seconds: 30
+    digicert_api_key: "secret/certmesh/digicert/api_key"         # Vault path for DigiCert API key (CM_VAULT_PATH_DIGICERT)
+    venafi_credentials: "secret/certmesh/venafi/credentials"     # Vault path for Venafi credentials (CM_VAULT_PATH_VENAFI)
 
 digicert:
-  base_url: "https://www.digicert.com/services/v2"
-  timeout_seconds: 30
+  base_url: "https://www.digicert.com/services/v2"  # DigiCert API base URL (CM_DIGICERT_BASE_URL)
+  timeout_seconds: 30                    # HTTP timeout for DigiCert requests (CM_DIGICERT_TIMEOUT)
+  tls_verify: true                       # Verify DigiCert TLS certificate (CM_DIGICERT_TLS_VERIFY)
+  ca_bundle: ""                          # Custom CA bundle path (CM_DIGICERT_CA_BUNDLE)
+
+  connection_pool:
+    pool_connections: 10                 # Number of connection pool connections (CM_DIGICERT_POOL_CONNECTIONS)
+    pool_maxsize: 20                     # Maximum connection pool size (CM_DIGICERT_POOL_MAXSIZE)
 
   output:
-    destination: "filesystem"
-    base_path: "/etc/certmesh/tls/digicert"
-    cert_filename: "{order_id}_cert.pem"
-    key_filename: "{order_id}_key.pem"
-    chain_filename: "{order_id}_chain.pem"
-    vault_path_template: "secret/certmesh/tls/digicert/{order_id}"
+    destination: "filesystem"            # Output destination: filesystem, vault, secrets_manager, or list (CM_DIGICERT_OUTPUT_DEST)
+    base_path: "/etc/certmesh/tls/digicert"  # Filesystem output directory (CM_DIGICERT_OUTPUT_PATH)
+    cert_filename: "{order_id}_cert.pem"     # Certificate filename template
+    key_filename: "{order_id}_key.pem"       # Private key filename template
+    chain_filename: "{order_id}_chain.pem"   # CA chain filename template
+    vault_path_template: "secret/certmesh/tls/digicert/{order_id}"  # Vault KV path template (CM_DIGICERT_VAULT_PATH)
+    sm_secret_name_template: ""          # AWS Secrets Manager name template (CM_DIGICERT_SM_SECRET_NAME)
+    sm_region: ""                        # AWS region for Secrets Manager (CM_DIGICERT_SM_REGION)
 
   certificate:
-    key_size: 4096
+    key_size: 4096                       # RSA key size in bits (CM_DIGICERT_KEY_SIZE)
+    product_name_id: "ssl_plus"          # DigiCert product type (CM_DIGICERT_PRODUCT)
+    validity_years: 1                    # Certificate validity period in years (CM_DIGICERT_VALIDITY_YEARS)
+    signature_hash: "sha256"             # Signature hash algorithm
+    organization_id: null                # DigiCert organization ID (CM_DIGICERT_ORG_ID)
     subject:
-      country: "US"
-      state: ""
-      locality: ""
-      organisation: ""
-      organisational_unit: ""
-    product_name_id: "ssl_plus"
-    validity_years: 1
-    signature_hash: "sha256"
+      country: "US"                      # Subject country code (CM_DIGICERT_SUBJECT_COUNTRY)
+      state: ""                          # Subject state/province (CM_DIGICERT_SUBJECT_STATE)
+      locality: ""                       # Subject locality/city (CM_DIGICERT_SUBJECT_LOCALITY)
+      organisation: ""                   # Subject organization name (CM_DIGICERT_SUBJECT_ORG)
+      organisational_unit: ""            # Subject organizational unit (CM_DIGICERT_SUBJECT_OU)
 
   polling:
-    interval_seconds: 15
-    max_wait_seconds: 1800
+    interval_seconds: 15                 # Polling interval for certificate issuance (CM_DIGICERT_POLL_INTERVAL)
+    max_wait_seconds: 1800               # Maximum polling wait time (CM_DIGICERT_POLL_MAX_WAIT)
 
   retry:
-    max_attempts: 5
-    wait_min_seconds: 2
-    wait_max_seconds: 60
-    wait_multiplier: 1.5
+    max_attempts: 5                      # Maximum retry attempts (CM_DIGICERT_RETRY_ATTEMPTS)
+    wait_min_seconds: 2                  # Minimum retry backoff in seconds
+    wait_max_seconds: 60                 # Maximum retry backoff in seconds
+    wait_multiplier: 1.5                 # Retry backoff multiplier
 
   circuit_breaker:
-    failure_threshold: 5
-    recovery_timeout_seconds: 120
+    failure_threshold: 5                 # Failures before circuit opens
+    recovery_timeout_seconds: 120        # Seconds before circuit half-opens
 
 venafi:
-  base_url: "https://venafi.example.com"
-  auth_method: "oauth"
-  oauth_client_id: "certapi"
-  oauth_scope: "certificate:manage"
-  tls_verify: true
-  timeout_seconds: 30
+  base_url: ""                           # Venafi TPP base URL (CM_VENAFI_BASE_URL)
+  auth_method: "oauth"                   # Authentication method: oauth, ldap (CM_VENAFI_AUTH_METHOD)
+  oauth_client_id: "certapi"             # OAuth client ID (CM_VENAFI_OAUTH_CLIENT_ID)
+  oauth_scope: "certificate:manage"      # OAuth scope (CM_VENAFI_OAUTH_SCOPE)
+  tls_verify: true                       # Verify Venafi TLS certificate (CM_VENAFI_TLS_VERIFY)
+  timeout_seconds: 30                    # HTTP timeout for Venafi requests (CM_VENAFI_TIMEOUT)
 
   output:
-    destination: "filesystem"
-    base_path: "/etc/certmesh/tls/venafi"
-    cert_filename: "{guid}_cert.pem"
-    key_filename: "{guid}_key.pem"
-    chain_filename: "{guid}_chain.pem"
-    vault_path_template: "secret/certmesh/tls/venafi/{guid}"
+    destination: "filesystem"            # Output destination: filesystem, vault, secrets_manager, or list (CM_VENAFI_OUTPUT_DEST)
+    base_path: "/etc/certmesh/tls/venafi"    # Filesystem output directory (CM_VENAFI_OUTPUT_PATH)
+    cert_filename: "{guid}_cert.pem"         # Certificate filename template
+    key_filename: "{guid}_key.pem"           # Private key filename template
+    chain_filename: "{guid}_chain.pem"       # CA chain filename template
+    vault_path_template: "secret/certmesh/tls/venafi/{guid}"  # Vault KV path template (CM_VENAFI_VAULT_PATH)
+    sm_secret_name_template: ""          # AWS Secrets Manager name template (CM_VENAFI_SM_SECRET_NAME)
+    sm_region: ""                        # AWS region for Secrets Manager (CM_VENAFI_SM_REGION)
 
   certificate:
-    key_size: 4096
-    pkcs12_export_passphrase_env: "CM_VENAFI_PKCS12_PASSPHRASE"
+    key_size: 4096                       # RSA key size in bits (CM_VENAFI_KEY_SIZE)
+    pkcs12_export_passphrase_env: "CM_VENAFI_PKCS12_PASSPHRASE"  # Env var name for PKCS#12 passphrase
 
   approval:
-    reason: "Automated renewal approved by certmesh"
+    reason: "Automated renewal approved by certmesh"  # Default approval reason (CM_VENAFI_APPROVAL_REASON)
 
   polling:
-    interval_seconds: 15
-    max_wait_seconds: 1800
+    interval_seconds: 15                 # Polling interval for certificate issuance
+    max_wait_seconds: 1800               # Maximum polling wait time
 
   retry:
-    max_attempts: 5
-    wait_min_seconds: 2
-    wait_max_seconds: 60
-    wait_multiplier: 1.5
+    max_attempts: 5                      # Maximum retry attempts
+    wait_min_seconds: 2                  # Minimum retry backoff in seconds
+    wait_max_seconds: 60                 # Maximum retry backoff in seconds
+    wait_multiplier: 1.5                 # Retry backoff multiplier
 
   circuit_breaker:
-    failure_threshold: 5
-    recovery_timeout_seconds: 120
+    failure_threshold: 5                 # Failures before circuit opens
+    recovery_timeout_seconds: 120        # Seconds before circuit half-opens
 
 acm:
-  region: "us-east-1"
-  timeout_seconds: 30
+  region: ""                             # AWS region for ACM (CM_ACM_REGION)
+  timeout_seconds: 30                    # HTTP timeout for ACM requests
 
   output:
-    destination: "filesystem"
-    base_path: "/etc/certmesh/tls/acm"
-    cert_filename: "{cert_arn_short}_cert.pem"
-    key_filename: "{cert_arn_short}_key.pem"
-    chain_filename: "{cert_arn_short}_chain.pem"
+    destination: "filesystem"            # Output destination: filesystem, vault, secrets_manager, or list (CM_ACM_OUTPUT_DEST)
+    base_path: "/etc/certmesh/tls/acm"      # Filesystem output directory (CM_ACM_OUTPUT_PATH)
+    cert_filename: "{cert_arn_short}_cert.pem"   # Certificate filename template
+    key_filename: "{cert_arn_short}_key.pem"     # Private key filename template
+    chain_filename: "{cert_arn_short}_chain.pem" # CA chain filename template
+    sm_secret_name_template: ""          # AWS Secrets Manager name template (CM_ACM_SM_SECRET_NAME)
+    sm_region: ""                        # AWS region for Secrets Manager (CM_ACM_SM_REGION)
 
   certificate:
-    key_algorithm: "RSA_2048"
-    validation_method: "DNS"
+    key_algorithm: "RSA_2048"            # Key algorithm: RSA_2048, EC_prime256v1, etc. (CM_ACM_KEY_ALGORITHM)
+    validation_method: "DNS"             # Certificate validation method: DNS, EMAIL (CM_ACM_VALIDATION_METHOD)
+    idempotency_token: ""                # Optional idempotency token for ACM requests
 
   private_ca:
-    ca_arn: ""
-    signing_algorithm: "SHA256WITHRSA"
-    validity_days: 365
-    template_arn: ""
+    ca_arn: ""                           # ACM Private CA ARN (CM_ACM_PCA_ARN)
+    signing_algorithm: "SHA256WITHRSA"   # Signing algorithm for private CA (CM_ACM_PCA_SIGNING_ALGORITHM)
+    validity_days: 365                   # Certificate validity in days (CM_ACM_PCA_VALIDITY_DAYS)
+    template_arn: ""                     # Certificate template ARN
 
   polling:
-    interval_seconds: 10
-    max_wait_seconds: 600
+    interval_seconds: 10                 # Polling interval for certificate issuance
+    max_wait_seconds: 600                # Maximum polling wait time
+
+remote:
+  url: ""                                # Remote certmesh server URL (CM_REMOTE_URL)
+  timeout_seconds: 30                    # HTTP timeout for remote requests (CM_REMOTE_TIMEOUT)
+  ca_cert: ""                            # Custom CA certificate path (CM_REMOTE_CA_CERT)
+  verify_tls: true                       # Verify remote TLS certificate (CM_REMOTE_TLS_VERIFY)
+  retry_attempts: 3                      # Number of retry attempts (CM_REMOTE_RETRY_ATTEMPTS)
+  retry_backoff_multiplier: 1.0          # Retry backoff multiplier
+  circuit_breaker_threshold: 5           # Failures before circuit opens
+  circuit_breaker_recovery_seconds: 30   # Seconds before circuit half-opens
 
 logging:
-  level: "INFO"
-  format: "%(asctime)s [%(levelname)s] %(name)s - %(funcName)s:%(lineno)d - %(message)s"
-  datefmt: "%Y-%m-%dT%H:%M:%S"
+  level: "INFO"                          # Log level: DEBUG, INFO, WARNING, ERROR, CRITICAL (CM_LOG_LEVEL)
+  format: "%(asctime)s [%(levelname)s] %(name)s - %(funcName)s:%(lineno)d - %(message)s"  # Log format string
+  datefmt: "%Y-%m-%dT%H:%M:%S"          # Date format for log timestamps
+  log_format: "json"                     # Structured log format: json, text (CM_LOG_FORMAT)
