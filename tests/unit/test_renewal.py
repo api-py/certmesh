@@ -6,8 +6,17 @@ from datetime import timedelta
 import pytest
 import responses
 
-from certmesh.errors import ConfigurationError, ConflictError, StillPendingError, TransientError
-from certmesh.models import Certificate, IssueRequest
+from certmesh.crypto import csr_names, load_csr
+from certmesh.errors import (
+    ConfigurationError,
+    ConflictError,
+    NotFoundError,
+    RejectedError,
+    StillPendingError,
+    TransientError,
+)
+from certmesh.issuance import open_requests
+from certmesh.models import Certificate, IssueRequest, Submission
 from certmesh.pushgateway import push, render
 from certmesh.renewal import inventory, issue, renew
 from certmesh.resilience import make_upstream
@@ -175,3 +184,84 @@ def test_metrics(app, clock):
     responses.put("http://push.example/metrics/job/certmesh/instance/default")
     push(settings, report, make_upstream("push", settings.resilience, clock.runtime()))
     assert responses.calls[0].request.body.endswith("\n")
+
+
+def managed(app, clock, *names):
+    for name in names:
+        issue(app, "digicert", IssueRequest(name))
+    clock.seconds += 61 * DAY
+
+
+def test_slow_orders_do_not_starve_the_others(app, clock, fake):
+    """Orders that wait for an approval once used up the time of every run."""
+    names = [f"slow{number}.example" for number in range(6)]
+    managed(app, clock, *names, "good.example")
+
+    def poll(reference, csr_pem):
+        if "slow" in csr_names(load_csr(csr_pem))[0]:
+            return Submission(reference, "pending", message="needs approval")
+        return fake.poll(reference, csr_pem)
+
+    slow = replace(app, provider=lambda _name: fake.provider(poll=poll))
+    began = clock.seconds
+    first = outcomes(renew(slow))
+    assert first == {**dict.fromkeys(names, "pending"), "good.example": "renewed"}
+    assert clock.seconds - began <= app.settings.issuance.max_wait_seconds
+    clock.seconds += 30 * DAY
+    assert outcomes(renew(slow)) == {**dict.fromkeys(names, "failed"), "good.example": "valid"}
+
+
+def test_failing_certificates_do_not_use_up_the_limit(tmp_path, clock, fake):
+    app = app_for(tmp_path, clock, {"CM_RENEWAL_MAX_PER_RUN": "2"}, provider=fake.provider())
+    managed(app, clock, "bad1.example", "bad2.example", "good.example")
+
+    def submit(csr_pem, request):
+        if request.common_name.startswith("bad"):
+            raise RejectedError("no")
+        return fake.submit(csr_pem, request)
+
+    broken = replace(app, provider=lambda _name: fake.provider(submit=submit))
+    assert outcomes(renew(broken))["good.example"] == "due"
+    clock.seconds += 3601
+    assert outcomes(renew(broken))["good.example"] == "renewed"
+
+
+def test_an_unexpected_error_stops_only_its_own_certificate(app, clock, fake):
+    managed(app, clock, "a.example", "b.example")
+
+    def poll(reference, csr_pem):
+        if csr_names(load_csr(csr_pem))[0] == "a.example":
+            raise OSError("No space left on device")
+        return fake.poll(reference, csr_pem)
+
+    broken = replace(app, provider=lambda _name: fake.provider(poll=poll))
+    assert outcomes(renew(broken)) == {"a.example": "failed", "b.example": "renewed"}
+    assert outcomes(renew(app))["a.example"] == "renewed"
+
+
+def test_a_lost_order_is_replaced(app, clock, fake):
+    """An order that no longer exists once blocked its certificate for ever."""
+    managed(app, clock, "a.example")
+
+    def gone(_reference, _csr_pem):
+        raise NotFoundError("404")
+
+    broken = replace(app, provider=lambda _name: fake.provider(poll=gone))
+    assert outcomes(renew(broken)) == {"a.example": "failed"}
+    assert open_requests(app.store()) == []
+    clock.seconds += 3601
+    assert outcomes(renew(app)) == {"a.example": "renewed"}
+
+
+def test_a_request_finished_elsewhere_is_not_ordered_again(app, clock, fake):
+    managed(app, clock, "a.example")
+    fake.polls_before_issue = 1000
+
+    def finished_elsewhere(seconds):
+        clock.seconds += seconds
+        for request in open_requests(app.store()):
+            app.store().delete(request.key)
+
+    runtime = replace(app.runtime, sleep=finished_elsewhere)
+    assert outcomes(renew(replace(app, runtime=runtime))) == {"a.example": "deferred"}
+    assert len(fake.submissions) == 2
