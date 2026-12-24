@@ -19,7 +19,7 @@ from certmesh.errors import (
 from certmesh.issuance import open_requests
 from certmesh.models import CertificateQuery, IssueRequest
 from certmesh.renewal import finish, issue
-from tests.helpers import Authority, app_for
+from tests.helpers import START, Authority, app_for
 
 BASE = "https://www.digicert.com/services/v2"
 ENV = {
@@ -205,3 +205,26 @@ def test_api_key_from_vault(tmp_path, clock):
     responses.get(f"{BASE}/certificate/9", json={"id": 9})
     app_for(tmp_path, clock, vault).provider("digicert").describe("9")
     assert responses.calls[1].request.headers["X-DC-DEVKEY"] == "from-vault"
+
+
+@responses.activate
+def test_lookup_reads_every_recent_order(app, csr):
+    """Old orders for the same name once hid the new one, which led to a second order."""
+    old = [{"id": number, "date_created": "2025-01-01T00:00:00+00:00"} for number in range(1, 61)]
+    new = {"id": 99, "date_created": START.isoformat()}
+    responses.get(f"{BASE}/order/certificate", json={"orders": [*old, new], "page": {"total": 61}})
+    responses.get(f"{BASE}/order/certificate/99", json={"certificate": {"csr": csr}})
+    find = app.provider("digicert").find
+    assert find(csr, IssueRequest("a.example", requested_at=START)) == "99"
+    with pytest.raises(OutcomeUnknownError, match="61 recent orders"):
+        find(csr, IssueRequest("a.example"))
+
+
+@responses.activate
+def test_an_issued_order_without_its_certificate_is_not_lost(app, csr):
+    responses.get(
+        f"{BASE}/order/certificate/5", json={"status": "issued", "certificate": {"id": 9}}
+    )
+    responses.get(f"{BASE}/certificate/9/download/format/pem_all", status=404)
+    with pytest.raises(TransientError, match="not available yet"):
+        app.provider("digicert").poll("5", csr)

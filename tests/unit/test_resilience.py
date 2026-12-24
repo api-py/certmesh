@@ -7,11 +7,12 @@ import pytest
 
 from certmesh.errors import (
     CircuitOpenError,
+    NotSentError,
     OutcomeUnknownError,
     RejectedError,
     TransientError,
 )
-from certmesh.resilience import Upstream, execute, make_upstream, system_runtime
+from certmesh.resilience import Upstream, execute, make_upstream, system_runtime, time_limit
 from tests.helpers import Clock, settings_for
 
 
@@ -172,3 +173,23 @@ def test_a_full_upstream_says_so(limits):
     with pytest.raises(TransientError, match="too many requests") as caught:
         execute(upstream, lambda: None, idempotent=False, description="t")
     assert caught.value.not_processed
+
+
+def test_an_outer_limit_covers_nested_operations(upstream, clock):
+    def slow():
+        clock.seconds += 50
+        raise TransientError("slow", not_processed=True)
+
+    with time_limit(clock.seconds + 60), pytest.raises(TransientError):
+        execute(upstream, slow, idempotent=True, description="x")
+    assert clock.seconds <= 110
+    with time_limit(clock.seconds), pytest.raises(NotSentError):
+        execute(upstream, lambda: 1, idempotent=True, description="x")
+    assert execute(upstream, lambda: 1, idempotent=True, description="x") == 1
+
+
+def test_our_own_delay_is_not_held_against_the_upstream(upstream, clock):
+    for _ in range(50):
+        with time_limit(clock.seconds), pytest.raises(NotSentError):
+            execute(upstream, lambda: 1, idempotent=True, description="x")
+    assert upstream.breaker.state() == "closed"

@@ -124,12 +124,12 @@ def open_app(
         "digicert": lambda: make_digicert(
             _digicert_send(config, secret, vault, upstream("digicert")),
             config.digicert,
-            _settle(config, "digicert"),
+            *_patience(config, "digicert"),
         ),
         "venafi": lambda: make_venafi(
             _venafi_send(config, secret, vault, upstream),
             config.venafi,
-            _settle(config, "venafi"),
+            *_patience(config, "venafi"),
         ),
         "vault-pki": lambda: make_vault_pki(vault(), config.vault_pki),
         "acm": lambda: make_acm(aws_call("acm")),
@@ -194,10 +194,11 @@ def _limits(config: Settings, name: str) -> Any:
     return config.resilience.model_copy(update={"operation_deadline_seconds": seconds})
 
 
-def _settle(config: Settings, name: str) -> float:
-    """After this time an unanswered submission is certainly no longer under way."""
+def _patience(config: Settings, name: str) -> tuple[float, float]:
+    """How long a submission may take, and when its outcome is settled at the authority."""
     timeouts = config.venafi if name == "venafi" else config.http
-    return float(_limits(config, name).operation_deadline_seconds + timeouts.read_timeout_seconds)
+    limit = float(_limits(config, name).operation_deadline_seconds)
+    return limit, limit + timeouts.read_timeout_seconds
 
 
 def _digicert_send(

@@ -12,6 +12,7 @@ from typing import Any
 from urllib.parse import quote
 
 from certmesh.crypto import csr_fingerprint
+from certmesh.errors import RejectedError, TransientError
 from certmesh.models import (
     Certificate,
     CertificateQuery,
@@ -59,7 +60,13 @@ def make_remote_provider(send: Send, name: str) -> Provider:
             "renewal_of": request.renewal_of,
         }
         # The API recognises a repeated signing request, so this is safe to resend.
-        answer = json_object(send("POST", f"{PREFIX}/requests", json=body, idempotent=True))
+        try:
+            answer = json_object(send("POST", f"{PREFIX}/requests", json=body, idempotent=True))
+        except RejectedError as exc:
+            if exc.code != "409":
+                raise
+            # Another copy of this request is being recorded, so the key must stay.
+            raise TransientError(f"the request is being recorded, {exc}") from exc
         return _submission(answer)
 
     def poll(reference: str, _csr_pem: str) -> Submission:

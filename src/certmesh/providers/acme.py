@@ -25,8 +25,10 @@ from certmesh.aws import AwsCall
 from certmesh.config import AcmeSection
 from certmesh.crypto import all_names, generate_key, key_from_pem, key_to_pem, load_csr
 from certmesh.errors import (
+    CertmeshError,
     ConfigurationError,
     ConflictError,
+    DeliveryError,
     NotFoundError,
     OutcomeUnknownError,
     RejectedError,
@@ -40,6 +42,7 @@ logger = logging.getLogger(__name__)
 
 NONCE_ATTEMPTS = 10
 PROOF_MODE = 0o644
+PROOF_DIRECTORY_MODE = 0o755
 REASONS: Mapping[RevocationReason, int] = {
     "unspecified": 0,
     "key_compromise": 1,
@@ -111,14 +114,15 @@ def make_acme(send: Send, settings: AcmeSection, store: Store, challenge: Challe
         return ""
 
     def clean(address: str) -> None:
-        body = json_object(post(address, None))
-        offered = _offer(body, challenge.kind)
-        if offered:
-            challenge.remove(
-                body["identifier"]["value"],
-                offered["token"],
-                _proof(account_key(store), offered["token"]),
-            )
+        """Take the proof away. A leftover is harmless and must not block the certificate."""
+        try:
+            body = json_object(post(address, None))
+            offered = _offer(body, challenge.kind)
+            if offered:
+                proof = _proof(account_key(store), offered["token"])
+                challenge.remove(body["identifier"]["value"], offered["token"], proof)
+        except CertmeshError as exc:
+            logger.warning("challenge not removed", extra={"reason": str(exc)})
 
     def download(certificate_id: str) -> str:
         return post(certificate_id, None).text
@@ -154,13 +158,20 @@ def http_challenge(webroot: str) -> Challenge:
         return base / token
 
     def publish(_name: str, token: str, proof: str) -> None:
-        make_directory(base)
         path = path_of(token)
-        path.write_text(proof, encoding="ascii")
-        path.chmod(PROOF_MODE)  # the web server runs as another user
+        make_directory(base, PROOF_DIRECTORY_MODE)  # the web server runs as another user
+        try:
+            path.write_text(proof, encoding="ascii")
+            path.chmod(PROOF_MODE)
+        except OSError as exc:
+            raise DeliveryError(f"cannot write {path}: {exc.strerror}") from exc
 
     def remove(_name: str, token: str, _proof: str) -> None:
-        path_of(token).unlink(missing_ok=True)
+        path = path_of(token)
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            raise DeliveryError(f"cannot remove {path}: {exc.strerror}") from exc
 
     return Challenge("http-01", publish, remove)
 

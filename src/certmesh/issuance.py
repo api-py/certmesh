@@ -39,7 +39,7 @@ from certmesh.errors import (
 )
 from certmesh.files import safe_name
 from certmesh.models import Bundle, IssueRequest, Provider, Submission
-from certmesh.resilience import Runtime
+from certmesh.resilience import Runtime, time_limit
 from certmesh.state import Store
 
 logger = logging.getLogger(__name__)
@@ -139,7 +139,14 @@ def prepare(
         private_key_pem=private_key_pem,
         renewal_of=wanted.renewal_of,
     )
-    version = desk.store.write(record_key, _to_record(request), None)
+    try:
+        version = desk.store.write(record_key, _to_record(request), None)
+    except ConflictError:
+        winner = load(desk.store, record_key)  # recorded by somebody else just now
+        if winner is None:
+            raise
+        # A signing request made here is of no use any more, the winner has its own.
+        return _same_request(winner, wanted, "" if private_key_pem else csr_pem)
     return replace(request, version=version)
 
 
@@ -161,9 +168,21 @@ def advance(
     if request.stage == "pending":
         return _submit(desk, provider, request, refused)
     if request.stage == "submitted":
-        assert provider.poll is not None
-        return _record_answer(desk, request, provider.poll(request.reference, request.csr_pem))
+        return _record_answer(desk, request, _look(desk, provider, request))
     return request
+
+
+def _look(desk: Desk, provider: Provider, request: Request) -> Submission:
+    """Ask for the state. A request the authority no longer knows will never be issued."""
+    assert provider.poll is not None
+    try:
+        return provider.poll(request.reference, request.csr_pem)
+    except NotFoundError as exc:
+        age = desk.runtime.now() - datetime.fromisoformat(request.updated_at)
+        patience = max(provider.settle_seconds, desk.settings.poll_interval_seconds)
+        if age <= timedelta(seconds=patience):  # it may not be visible yet
+            raise TransientError(f"{provider.name}: not visible yet, {exc}") from exc
+        return Submission(request.reference, "rejected", message=f"no longer known, {exc}")
 
 
 def complete(
@@ -253,19 +272,29 @@ def _submit(desk: Desk, provider: Provider, request: Request, refused: Refused) 
             f"the request for {request.common_name} may still be under way, "
             f"it can be continued after {request.busy_until}"
         )
-    wanted = IssueRequest(request.common_name, request.sans, request.name, request.renewal_of)
+    wanted = IssueRequest(
+        request.common_name,
+        request.sans,
+        request.name,
+        request.renewal_of,
+        datetime.fromisoformat(request.created_at),
+    )
+    # Everything below ends before ``busy_until``, so nobody else starts too early.
+    end = desk.runtime.monotonic() + provider.submit_seconds
     until = now + timedelta(seconds=provider.settle_seconds)
     # Whoever writes this first may talk to the authority. Everybody else gets a conflict.
     claimed = save(desk, request, busy_until=until.isoformat())
     if uncertain and not provider.repeatable:
         if provider.find is None:
             raise OutcomeUnknownError(f"{provider.name} cannot look up {request.common_name}")
-        reference = provider.find(request.csr_pem, wanted)
+        with time_limit(end):
+            reference = provider.find(request.csr_pem, wanted)
         if reference:
             logger.info("request found", extra={"request": request.key, "reference": reference})
             return save(desk, claimed, stage="submitted", reference=reference)
     try:
-        answer = provider.submit(request.csr_pem, wanted)
+        with time_limit(end):
+            answer = provider.submit(request.csr_pem, wanted)
     except OutcomeUnknownError:
         raise
     except TransientError as exc:
@@ -320,6 +349,6 @@ def _same_request(existing: Request, wanted: IssueRequest, csr_pem: str) -> Requ
     return existing
 
 
-def explain(error: CertmeshError) -> str:
+def explain(error: Exception) -> str:
     """One line for reports."""
     return f"{type(error).__name__}: {error}"

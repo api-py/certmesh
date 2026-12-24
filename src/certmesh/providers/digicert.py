@@ -3,11 +3,18 @@
 from __future__ import annotations
 
 from collections.abc import Iterator, Mapping
+from datetime import datetime, timedelta
 from typing import Any
 
 from certmesh.config import DigicertSection
 from certmesh.crypto import all_names, certificate_text, same_key
-from certmesh.errors import ConfigurationError, InputError, OutcomeUnknownError, TransientError
+from certmesh.errors import (
+    ConfigurationError,
+    InputError,
+    NotFoundError,
+    OutcomeUnknownError,
+    TransientError,
+)
 from certmesh.models import (
     Certificate,
     CertificateQuery,
@@ -21,6 +28,7 @@ from certmesh.transport import Send, json_object
 
 PAGE_SIZE = 100
 LOOKUP_LIMIT = 50
+CLOCK_TOLERANCE = timedelta(days=1)
 REJECTED = frozenset({"canceled", "rejected", "revoked", "expired"})
 REASONS: Mapping[RevocationReason, str] = {
     "unspecified": "unspecified",
@@ -31,7 +39,9 @@ REASONS: Mapping[RevocationReason, str] = {
 }
 
 
-def make_digicert(send: Send, settings: DigicertSection, settle_seconds: float) -> Provider:
+def make_digicert(
+    send: Send, settings: DigicertSection, submit_seconds: float, settle_seconds: float
+) -> Provider:
     """Create the DigiCert provider. Its reference is the order number."""
 
     def orders(filters: Mapping[str, str]) -> Iterator[dict[str, Any]]:
@@ -92,11 +102,24 @@ def make_digicert(send: Send, settings: DigicertSection, settle_seconds: float) 
             return Submission(reference, "rejected", message=f"the order is {status}")
         if status != "issued" or not certificate_id:
             return Submission(reference, "pending", certificate_id, message=status)
-        return Submission(reference, "issued", certificate_id, download(certificate_id))
+        try:
+            text = download(certificate_id)
+        except NotFoundError as exc:  # the order exists, so the certificate will follow
+            raise TransientError(f"digicert: not available yet, {exc}") from exc
+        return Submission(reference, "issued", certificate_id, text)
 
     def find(csr_pem: str, request: IssueRequest) -> str | None:
-        candidates = orders({"filters[common_name]": request.common_name})
-        for _, order in zip(range(LOOKUP_LIMIT), candidates, strict=False):
+        candidates = [
+            order
+            for order in orders({"filters[common_name]": request.common_name})
+            if not _older(order, request.requested_at)
+        ]
+        if len(candidates) > LOOKUP_LIMIT:
+            raise OutcomeUnknownError(
+                f"digicert: {len(candidates)} recent orders for {request.common_name}, "
+                "check in CertCentral whether one belongs to this request"
+            )
+        for order in candidates:
             detail = json_object(send("GET", f"/order/certificate/{_number(str(order['id']))}"))
             other = section(detail, "certificate").get("csr")
             if not other:
@@ -136,8 +159,15 @@ def make_digicert(send: Send, settings: DigicertSection, settle_seconds: float) 
         find=find,
         download=download,
         revoke=revoke,
+        submit_seconds=submit_seconds,
         settle_seconds=settle_seconds,
     )
+
+
+def _older(order: dict[str, Any], than: datetime | None) -> bool:
+    """Whether an order was certainly placed before a request existed."""
+    placed = moment(order.get("date_created"))
+    return bool(than and placed and placed < than - CLOCK_TOLERANCE)
 
 
 def _from_order(order: dict[str, Any]) -> Certificate:

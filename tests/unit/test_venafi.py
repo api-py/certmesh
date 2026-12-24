@@ -17,6 +17,7 @@ from certmesh.errors import (
     AuthenticationError,
     ConfigurationError,
     InputError,
+    NotFoundError,
     OutcomeUnknownError,
     RejectedError,
     TransientError,
@@ -48,6 +49,11 @@ def tpp():
     with responses.RequestsMock(assert_all_requests_are_fired=False) as mock:
         mock.post(f"{BASE}/vedauth/authorize/oauth", json={"access_token": "t", "expires_in": 900})
         yield mock
+
+
+@pytest.fixture
+def csr_pem(app):
+    return build_csr(generate_key("ec-p256"), "a.example", (), app.settings.issuance.subject)
 
 
 def bodies(tpp, path: str) -> list[dict]:
@@ -232,3 +238,67 @@ def test_slow_answers_over_a_real_socket(tmp_path, clock, slow_server, patience,
     )
     assert app.provider("venafi").describe(GUID).common_name == "a.example"
     assert len(hits) == attempts
+
+
+ERROR_STATE = "This certificate cannot be processed while it is in an error state."
+
+
+def test_a_certificate_in_an_error_state_is_no_outage(app, tpp, csr_pem):
+    """One broken object once stopped the renewal of all others."""
+    tpp.post(
+        f"{BASE}/vedsdk/certificates/retrieve",
+        status=500,
+        json={"Stage": 500, "Status": ERROR_STATE},
+    )
+    tpp.post(f"{BASE}/vedsdk/certificates/reset", json={"Success": True})
+    provider = app.provider("venafi")
+    for _ in range(10):
+        answer = provider.poll(DN, csr_pem)
+        assert (answer.state, answer.message) == ("rejected", ERROR_STATE)
+    assert app.upstreams()["venafi"].breaker.state() == "closed"
+    assert bodies(tpp, "/vedsdk/certificates/reset")[0] == {"CertificateDN": DN, "Restart": False}
+    assert provider.find(csr_pem, IssueRequest("a.example")) is None
+
+
+def test_the_error_state_counts_even_when_it_cannot_be_cleared(app, tpp, csr_pem):
+    tpp.post(f"{BASE}/vedsdk/certificates/retrieve", status=500, json={"Stage": 500})
+    tpp.post(f"{BASE}/vedsdk/certificates/reset", status=403)
+    assert app.provider("venafi").poll(DN, csr_pem).state == "rejected"
+
+
+@pytest.mark.parametrize("body", ["oops", '{"Error": "database"}'])
+def test_a_plain_server_error_is_an_outage(app, tpp, csr_pem, body):
+    tpp.post(f"{BASE}/vedsdk/certificates/retrieve", status=500, body=body)
+    with pytest.raises(TransientError):
+        app.provider("venafi").poll(DN, csr_pem)
+
+
+def test_a_missing_object_is_recognised(app, tpp, csr_pem):
+    tpp.post(
+        f"{BASE}/vedsdk/certificates/retrieve",
+        status=400,
+        json={"Error": f"Certificate {DN} does not exist."},
+    )
+    with pytest.raises(NotFoundError):
+        app.provider("venafi").poll(DN, csr_pem)
+
+
+def test_a_slow_submission_never_outlasts_its_claim(app, tpp, clock):
+    """The login, the queue and the retries once took longer than other processes waited."""
+
+    def slow_login(_request):
+        clock.seconds += 60
+        return 200, {}, json.dumps({"access_token": "t", "expires_in": 900})
+
+    def busy(_request):
+        return 429, {"Retry-After": "530"}, ""
+
+    tpp.replace(
+        responses.CallbackResponse("POST", f"{BASE}/vedauth/authorize/oauth", callback=slow_login)
+    )
+    tpp.add_callback("POST", f"{BASE}/vedsdk/certificates/request", busy)
+    with pytest.raises(TransientError):
+        issue(app, "venafi", IssueRequest("a.example"))
+    provider = app.provider("venafi")
+    assert clock.seconds <= provider.submit_seconds < provider.settle_seconds
+    assert len(bodies(tpp, "/vedsdk/certificates/request")) == 1

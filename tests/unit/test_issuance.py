@@ -10,13 +10,14 @@ from certmesh.crypto import build_csr, generate_key
 from certmesh.errors import (
     ConflictError,
     DeliveryError,
+    NotFoundError,
     OutcomeUnknownError,
     RejectedError,
     StillPendingError,
     TransientError,
     ValidationError,
 )
-from certmesh.issuance import open_requests
+from certmesh.issuance import open_requests, prepare
 from certmesh.models import IssueRequest, Submission
 from certmesh.renewal import finish, inventory, issue
 from tests.helpers import Authority, Clock, FakeProvider, app_for
@@ -207,3 +208,28 @@ def test_destinations_are_checked_before_ordering(tmp_path, clock, fake):
     with pytest.raises(DeliveryError):
         issue(app, "digicert", WANTED)
     assert fake.submissions == []
+
+
+def test_two_processes_that_start_together_share_one_request(tmp_path, clock, fake):
+    app = app_for(tmp_path, clock, provider=fake.provider())
+    store, desk = app.store(), app.desk()
+    wanted = IssueRequest("a.example")
+    first = prepare(desk, fake.provider(), wanted)
+    blind = iter([None])  # the other process looked just before the record appeared
+    racing = replace(store, read=lambda key: next(blind, store.read(key)))
+    second = prepare(replace(desk, store=racing), fake.provider(), wanted)
+    assert second.csr_pem == first.csr_pem
+
+
+def test_a_fresh_order_may_take_a_moment_to_appear(tmp_path, clock, fake):
+    looks = []
+
+    def poll(reference, csr_pem):
+        looks.append(reference)
+        if len(looks) < 3:
+            raise NotFoundError("404")
+        return fake.poll(reference, csr_pem)
+
+    app = app_for(tmp_path, clock, provider=fake.provider(poll=poll))
+    assert issue(app, "digicert", IssueRequest("a.example")).name == "a.example"
+    assert len(fake.submissions) == 1
