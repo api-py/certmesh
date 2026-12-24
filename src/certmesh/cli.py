@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import os
 import signal
 import sys
+import threading
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import asdict
 from datetime import datetime, timedelta
@@ -26,8 +29,10 @@ from certmesh.errors import (
     AuthenticationError,
     CertmeshError,
     ConfigurationError,
+    ConflictError,
     InputError,
     NotFoundError,
+    OutcomeUnknownError,
     PartialFailureError,
     TransientError,
 )
@@ -71,6 +76,8 @@ CODES: tuple[tuple[type[CertmeshError], Exit], ...] = (
     (AuthenticationError, Exit.AUTHENTICATION),
     (NotFoundError, Exit.NOT_FOUND),
     (TransientError, Exit.TRY_LATER),
+    (OutcomeUnknownError, Exit.TRY_LATER),
+    (ConflictError, Exit.TRY_LATER),
     (PartialFailureError, Exit.PARTIAL),
 )
 
@@ -89,6 +96,8 @@ def main(arguments: Sequence[str] | None = None) -> NoReturn:
     except click.ClickException as exc:
         exc.show()
         code = exc.exit_code
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else Exit.FAILED
     except (click.Abort, KeyboardInterrupt):
         click.echo("Interrupted.", err=True)
         code = Exit.INTERRUPTED
@@ -102,7 +111,25 @@ def main(arguments: Sequence[str] | None = None) -> NoReturn:
             err=True,
         )
         code = Exit.INTERNAL
+    _leave(code)
+
+
+def _leave(code: int) -> NoReturn:
+    """Exit, after a stop signal also when a thread still waits for a slow authority.
+
+    Python would wait for that thread until the container is killed. The request
+    is recorded, so nothing is lost.
+    """
+    main_thread = threading.main_thread()
+    busy = any(not item.daemon for item in threading.enumerate() if item is not main_thread)
+    if code == Exit.TERMINATED and busy:
+        _leave_now(code)
     sys.exit(code)
+
+
+def _leave_now(code: int) -> NoReturn:
+    logging.shutdown()
+    os._exit(code)
 
 
 def _terminate(_signal: int, _frame: FrameType | None) -> NoReturn:
@@ -260,10 +287,12 @@ def renew_command(ctx: click.Context, names: tuple[str, ...], force: bool, dry_r
     _show(ctx, report.items, ("name", "provider", "outcome", "not_after", "message"))
     if app.settings.renewal.pushgateway_url and not dry_run:
         _push(app, report)
+    if not report.successful:
+        return Exit.PARTIAL
     if dry_run:
         found = report.count("due") + report.count("pending")
         return Exit.WORK_FOUND if found else Exit.SUCCESS
-    return Exit.PARTIAL if report.count("failed") else Exit.SUCCESS
+    return Exit.SUCCESS
 
 
 @cli.command()
@@ -432,10 +461,15 @@ def config_check(ctx: click.Context) -> None:
     app = _app(ctx)
     checks: list[tuple[str, Callable[[], Any]]] = [
         ("settings", lambda: None),
-        *((f"provider {name}", lambda name=name: app.provider(name)) for name in app.providers),
+        *(
+            (f"provider {name}", lambda name=name: _check_provider(app, name))
+            for name in app.providers
+        ),
         ("state store", lambda: app.store().check()),
         *((f"destination {item.name}", item.check) for item in app.destinations()),
     ]
+    if not app.providers:
+        click.echo("note    no provider is enabled")
     failures = []
     for name, check in checks:
         try:
@@ -466,8 +500,12 @@ def serve(ctx: click.Context) -> None:
     settings = app.settings.api
     registry = CollectorRegistry()
     api = create_api(app, registry)
-    start_http_server(settings.metrics_port, settings.host, registry=registry)
-    uvicorn.run(
+    try:
+        start_http_server(settings.metrics_port, settings.host, registry=registry)
+    except OSError as exc:
+        address = f"{settings.host}:{settings.metrics_port}"
+        raise ConfigurationError(f"cannot serve metrics on {address}: {exc.strerror}") from exc
+    config = uvicorn.Config(
         api,
         host=settings.host,
         port=settings.port,
@@ -476,6 +514,9 @@ def serve(ctx: click.Context) -> None:
         server_header=False,
         timeout_graceful_shutdown=settings.shutdown_seconds,
     )
+    # Not uvicorn.run, because that waits without limit for threads that are still busy.
+    loop = (config.get_loop_factory() or asyncio.new_event_loop)()
+    loop.run_until_complete(uvicorn.Server(config).serve())
 
 
 @cli.command("mcp")
@@ -486,7 +527,10 @@ def mcp_command(ctx: click.Context) -> None:
         from certmesh.mcp_server import create_mcp_server
     except ImportError as exc:
         raise ConfigurationError('mcp needs: pip install "certmesh[mcp]"') from exc
-    create_mcp_server(_app(ctx)).run("stdio")
+    server = create_mcp_server(_app(ctx))
+    # Reading standard input cannot be interrupted. Requests are recorded, so leaving is safe.
+    signal.signal(signal.SIGTERM, lambda *_: _leave_now(Exit.TERMINATED))
+    server.run("stdio")
 
 
 @cli.command()
@@ -499,6 +543,12 @@ def completion(shell: str) -> None:
 
 
 # --------------------------------------------------------------------- helpers
+
+
+def _check_provider(app: App, name: str) -> None:
+    check = app.provider(name).check
+    if check:
+        check()
 
 
 def _supported[T](operation: T | None, provider: str, action: str) -> T:
