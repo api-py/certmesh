@@ -1,0 +1,76 @@
+{
+  "family": "certmesh-renew",
+  "requiresCompatibilities": [
+    "FARGATE"
+  ],
+  "networkMode": "awsvpc",
+  "cpu": "256",
+  "memory": "512",
+  "runtimePlatform": {
+    "cpuArchitecture": "ARM64",
+    "operatingSystemFamily": "LINUX"
+  },
+  "executionRoleArn": "arn:aws:iam::111122223333:role/certmesh-execution",
+  "taskRoleArn": "arn:aws:iam::111122223333:role/certmesh-task",
+  "containerDefinitions": [
+    {
+      "name": "certmesh",
+      "image": "ghcr.io/api-py/certmesh:4.0.0",
+      "essential": true,
+      "command": [
+        "renew"
+      ],
+      "environment": [
+        {
+          "name": "CM_PROVIDERS_ENABLED",
+          "value": "venafi"
+        },
+        {
+          "name": "CM_VENAFI_BASE_URL",
+          "value": "https://tpp.example.com"
+        },
+        {
+          "name": "CM_VENAFI_POLICY_DN",
+          "value": "\\VED\\Policy\\Web"
+        },
+        {
+          "name": "CM_STATE_BACKEND",
+          "value": "secrets_manager"
+        },
+        {
+          "name": "CM_OUTPUT_DESTINATIONS",
+          "value": "secrets_manager"
+        }
+      ],
+      "secrets": [
+        {
+          "name": "CM_VENAFI_USERNAME",
+          "valueFrom": "arn:aws:secretsmanager:eu-west-2:111122223333:secret:certmesh/venafi:username::"
+        },
+        {
+          "name": "CM_VENAFI_PASSWORD",
+          "valueFrom": "arn:aws:secretsmanager:eu-west-2:111122223333:secret:certmesh/venafi:password::"
+        }
+      ],
+      "readonlyRootFilesystem": true,
+      "user": "10001:10001",
+      "stopTimeout": 120,
+      "linuxParameters": {
+        "initProcessEnabled": true,
+        "capabilities": {
+          "drop": [
+            "ALL"
+          ]
+        }
+      },
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "/ecs/certmesh",
+          "awslogs-region": "eu-west-2",
+          "awslogs-stream-prefix": "certmesh-renew"
+        }
+      }
+    }
+  ]
+}

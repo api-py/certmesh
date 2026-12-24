@@ -1,0 +1,32 @@
+{
+  "Name": "certmesh-renew",
+  "ScheduleExpression": "rate(6 hours)",
+  "FlexibleTimeWindow": {
+    "Mode": "FLEXIBLE",
+    "MaximumWindowInMinutes": 30
+  },
+  "Target": {
+    "Arn": "arn:aws:ecs:eu-west-2:111122223333:cluster/platform",
+    "RoleArn": "arn:aws:iam::111122223333:role/certmesh-scheduler",
+    "RetryPolicy": {
+      "MaximumRetryAttempts": 3,
+      "MaximumEventAgeInSeconds": 3600
+    },
+    "EcsParameters": {
+      "TaskDefinitionArn": "arn:aws:ecs:eu-west-2:111122223333:task-definition/certmesh-renew",
+      "LaunchType": "FARGATE",
+      "TaskCount": 1,
+      "NetworkConfiguration": {
+        "awsvpcConfiguration": {
+          "Subnets": [
+            "subnet-0123456789abcdef0"
+          ],
+          "SecurityGroups": [
+            "sg-0123456789abcdef0"
+          ],
+          "AssignPublicIp": "DISABLED"
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,75 @@
+image:
+  repository: ghcr.io/api-py/certmesh
+  # Defaults to the application version of the chart.
+  tag: ""
+  # A digest wins over the tag.
+  digest: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+# Any certmesh setting, in the same structure as "certmesh config defaults".
+# State and certificates default to Vault, because pods have no lasting disk.
+config:
+  providers:
+    enabled: []
+  state:
+    backend: vault
+  output:
+    destinations: [vault]
+  vault:
+    url: ""
+    auth_method: kubernetes
+    auth_role: certmesh
+
+# Secrets with credentials such as CM_VENAFI_PASSWORD, mapped to the environment.
+existingSecrets: []
+
+# Extra environment, volumes and mounts, for example a private CA bundle.
+env: []
+volumes: []
+volumeMounts: []
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+
+# Lets the pod log in to Vault with its service account.
+automountServiceAccountToken: true
+
+api:
+  # Needs config.api.auth.issuer and config.api.auth.audience.
+  enabled: false
+  replicas: 2
+  terminationGracePeriodSeconds: 40
+  resources:
+    requests: {cpu: 50m, memory: 128Mi}
+    limits: {memory: 256Mi}
+  service:
+    type: ClusterIP
+    port: 80
+
+renew:
+  enabled: true
+  schedule: "17 */6 * * *"
+  timeZone: Etc/UTC
+  suspend: false
+  # Leave above config.renewal.run_deadline_seconds.
+  activeDeadlineSeconds: 3600
+  backoffLimit: 1
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  resources:
+    requests: {cpu: 50m, memory: 128Mi}
+    limits: {memory: 256Mi}
+
+networkPolicy:
+  enabled: true
+  # Who may call the API and read the metrics. Empty allows the namespace only.
+  ingressFrom: []
+
+podAnnotations: {}
+podLabels: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
