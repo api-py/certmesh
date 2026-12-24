@@ -1,9 +1,13 @@
 {{- if .Values.renew.enabled }}
+{{- $deadline := dig "renewal" "run_deadline_seconds" 3300 .Values.config | int }}
+{{- if le (int .Values.renew.activeDeadlineSeconds) $deadline }}
+{{- fail (printf "renew.activeDeadlineSeconds must be above config.renewal.run_deadline_seconds (%d)" $deadline) }}
+{{- end }}
 {{- with .Values.renew }}
 apiVersion: batch/v1
 kind: CronJob
 metadata:
-  name: {{ include "certmesh.fullname" $ }}-renew
+  name: {{ include "certmesh.renewName" $ }}
   labels:
     {{- include "certmesh.labels" $ | nindent 4 }}
     app.kubernetes.io/component: renew
@@ -18,6 +22,14 @@ spec:
   jobTemplate:
     spec:
       backoffLimit: {{ .backoffLimit }}
+      # A final failure stays visible. Only a stopped pod or "try again later" is repeated.
+      podFailurePolicy:
+        rules:
+          - action: FailJob
+            onExitCodes:
+              containerName: certmesh
+              operator: In
+              values: [1, 2, 3, 4, 5, 7, 70]
       activeDeadlineSeconds: {{ .activeDeadlineSeconds }}
       template:
         {{- include "certmesh.pod" (dict "root" $ "component" "renew" "args" (list "renew") "resources" .resources "restartPolicy" "Never" "gracePeriod" 60) | nindent 8 }}

@@ -114,6 +114,8 @@ jobs:
           kind load docker-image certmesh:test
           helm install certmesh deploy/helm/certmesh --wait --timeout 3m \
             --set image.repository=certmesh --set image.tag=test \
+            --set-json 'volumes=[{"name":"data","emptyDir":{}}]' \
+            --set-json 'volumeMounts=[{"name":"data","mountPath":"/data"}]' \
             --set api.enabled=true --set config.state.backend=filesystem \
             --set config.output.destinations='{filesystem}' \
             --set config.api.auth.issuer=https://login.example.com \
