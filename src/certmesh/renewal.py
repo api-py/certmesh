@@ -1,695 +1,322 @@
-"""
-certmesh.renewal
-================
-
-Automatic certificate renewal engine. Checks certificates across providers
-for approaching expiry and renews them based on a configurable policy.
-"""
+"""The renewal run: find what is due, renew it once, report everything."""
 
 from __future__ import annotations
 
 import logging
-import os
-from dataclasses import dataclass, field
-from datetime import UTC, datetime
-from pathlib import Path
-from typing import Any
+from collections.abc import Iterable, Iterator
+from dataclasses import asdict, dataclass, replace
+from datetime import UTC, datetime, timedelta
+from typing import Literal
 
-from certmesh.exceptions import (
-    ACMError,
-    CertMeshError,
-    DigiCertError,
-    LetsEncryptError,
-    VaultError,
-    VenafiError,
+from certmesh.app import App
+from certmesh.config import RenewalSection
+from certmesh.errors import CertmeshError, ConfigurationError, ConflictError, StillPendingError
+from certmesh.files import safe_name
+from certmesh.issuance import (
+    REQUESTS,
+    Issued,
+    Request,
+    complete,
+    discard,
+    explain,
+    open_requests,
+    pending_key,
+    prepare,
 )
+from certmesh.models import CertificateQuery, IssueRequest
+from certmesh.state import Store, lease
 
 logger = logging.getLogger(__name__)
 
-# Time unit conversion factors (to seconds)
-_UNIT_SECONDS = {
-    "hour": 3600,
-    "day": 86400,
-    "week": 604800,  # 7 days
-    "month": 2592000,  # 30 days
-    "year": 31536000,  # 365 days
-}
+INVENTORY = "inventory"
+Outcome = Literal["renewed", "due", "valid", "pending", "deferred", "failed"]
 
 
-@dataclass
-class RenewalPolicy:
-    """Policy controlling when certificates should be renewed."""
+@dataclass(frozen=True, slots=True)
+class Managed:
+    """A certificate this installation looks after."""
 
-    before_expiry: int = 30
-    unit: str = "day"
-    providers: list[str] = field(default_factory=lambda: ["all"])
-    dry_run: bool = False
-
-
-@dataclass
-class RenewalResult:
-    """Result of a renewal check/action for a single certificate."""
-
+    name: str
     provider: str
-    identifier: str  # ARN, GUID, serial, CN, etc.
     common_name: str
-    not_after: datetime | None
-    needs_renewal: bool
-    renewed: bool = False
-    error: str | None = None
-
-
-def _convert_to_seconds(value: int, unit: str) -> float:
-    """Convert a value + unit to seconds."""
-    if unit not in _UNIT_SECONDS:
-        raise ValueError(f"Invalid unit '{unit}'. Must be one of: {sorted(_UNIT_SECONDS)}")
-    return value * _UNIT_SECONDS[unit]
-
-
-def should_renew(not_after: datetime | None, policy: RenewalPolicy) -> bool:
-    """Check if a certificate should be renewed based on the policy."""
-    if not_after is None:
-        return False
-    threshold_seconds = _convert_to_seconds(policy.before_expiry, policy.unit)
-    now = datetime.now(UTC)
-    if not_after.tzinfo is None:
-        not_after = not_after.replace(tzinfo=UTC)
-    remaining = (not_after - now).total_seconds()
-    return remaining <= threshold_seconds
-
-
-def check_and_renew(
-    cfg: dict[str, Any],
-    policy: RenewalPolicy,
-) -> list[RenewalResult]:
-    """Scan configured providers for certificates approaching expiry.
-
-    Returns a list of RenewalResult objects describing what was checked
-    and what actions were taken (or would be taken in dry-run mode).
-    """
-    results: list[RenewalResult] = []
-    active_providers = policy.providers
-
-    if "all" in active_providers:
-        active_providers = ["vault-pki", "acm", "digicert", "venafi", "letsencrypt"]
-
-    for provider in active_providers:
-        try:
-            provider_results = _check_provider(cfg, provider, policy)
-            results.extend(provider_results)
-        except (CertMeshError, OSError) as exc:
-            logger.error(
-                "Error checking provider", extra={"provider": provider, "error": str(exc)}
-            )
-            results.append(
-                RenewalResult(
-                    provider=provider,
-                    identifier="*",
-                    common_name="*",
-                    not_after=None,
-                    needs_renewal=False,
-                    error=str(exc),
-                )
-            )
-
-    # Summary logging
-    total = len(results)
-    needs_renewal = sum(1 for r in results if r.needs_renewal)
-    renewed = sum(1 for r in results if r.renewed)
-    errors = sum(1 for r in results if r.error)
-
-    logger.info(
-        "Renewal check complete",
-        extra={
-            "total_checked": total,
-            "needs_renewal": needs_renewal,
-            "renewed": renewed,
-            "errors": errors,
-        },
-    )
-
-    pushgateway_url = cfg.get("pushgateway_url") or os.environ.get("CERTMESH_PUSHGATEWAY_URL", "")
-    if pushgateway_url:
-        from certmesh.renewal_metrics import push_renewal_metrics
-
-        push_renewal_metrics(results, pushgateway_url)
-
-    return results
-
-
-def _check_provider(
-    cfg: dict[str, Any],
-    provider: str,
-    policy: RenewalPolicy,
-) -> list[RenewalResult]:
-    """Check a single provider for certificates needing renewal.
-
-    Dispatches to provider-specific list/describe functions to enumerate
-    certificates, then checks each against the renewal policy.
-
-    Raises:
-        NotImplementedError: If the provider does not yet support
-            automated certificate enumeration.
-    """
-    logger.info(
-        "Checking provider for certificates approaching expiry", extra={"provider": provider}
-    )
-
-    provider_cfg = cfg.get(provider.replace("-", "_"), {})
-    if not provider_cfg:
-        logger.debug("Provider not configured, skipping", extra={"provider": provider})
-        return []
-
-    results: list[RenewalResult] = []
-
-    if provider == "acm":
-        results = _check_acm(cfg, policy)
-    elif provider == "digicert":
-        results = _check_digicert(cfg, policy)
-    elif provider == "venafi":
-        results = _check_venafi(cfg, policy)
-    elif provider == "vault-pki":
-        results = _check_vault_pki(cfg, policy)
-    elif provider == "letsencrypt":
-        results = _check_letsencrypt(cfg, policy)
-    else:
-        logger.warning(
-            "Provider does not support automated renewal enumeration",
-            extra={"provider": provider},
-        )
-
-    logger.info(
-        "Provider certificate check complete",
-        extra={
-            "provider": provider,
-            "certificate_count": len(results),
-            "needs_renewal": sum(1 for r in results if r.needs_renewal),
-        },
-    )
-    return results
-
-
-def _check_acm(
-    cfg: dict[str, Any],
-    policy: RenewalPolicy,
-) -> list[RenewalResult]:
-    """Check ACM certificates for upcoming expiry."""
-    from certmesh.providers import acm_client
-
-    acm_cfg = cfg.get("acm", {})
-    results: list[RenewalResult] = []
-
-    try:
-        summaries = acm_client.list_certificates(acm_cfg, statuses=["ISSUED"])
-    except (ACMError, OSError) as exc:
-        logger.error("Failed to list ACM certificates", extra={"error": str(exc)})
-        return [
-            RenewalResult(
-                provider="acm",
-                identifier="*",
-                common_name="*",
-                not_after=None,
-                needs_renewal=False,
-                error=str(exc),
-            )
-        ]
-
-    for cert in summaries:
-        needs = should_renew(cert.not_after, policy)
-        result = RenewalResult(
-            provider="acm",
-            identifier=cert.certificate_arn,
-            common_name=cert.domain_name,
-            not_after=cert.not_after,
-            needs_renewal=needs,
-        )
-
-        if needs and not policy.dry_run:
-            try:
-                acm_client.renew_certificate(acm_cfg, cert.certificate_arn)
-                result.renewed = True
-                logger.info(
-                    "ACM certificate renewed",
-                    extra={"arn": cert.certificate_arn, "domain": cert.domain_name},
-                )
-            except (ACMError, OSError) as exc:
-                result.error = str(exc)
-                logger.error(
-                    "ACM certificate renewal failed",
-                    extra={"arn": cert.certificate_arn, "error": str(exc)},
-                )
-
-        results.append(result)
-
-    return results
-
-
-# ---------------------------------------------------------------------------
-# ISO 8601 datetime parsing helper
-# ---------------------------------------------------------------------------
-
-
-def _parse_iso_datetime(date_str: str) -> datetime | None:
-    """Parse an ISO 8601 datetime string to a tz-aware ``datetime``.
-
-    Returns ``None`` if ``date_str`` is empty or unparseable.
-    Handles both ``Z`` suffix and ``+00:00`` offset variants.
-    """
-    if not date_str:
-        return None
-    # Normalise Z → +00:00 for fromisoformat (Python < 3.11 does not accept Z).
-    normalised = date_str.replace("Z", "+00:00")
-    try:
-        dt = datetime.fromisoformat(normalised)
-    except ValueError:
-        logger.warning(
-            "Could not parse certificate expiry date",
-            extra={"date_str": date_str},
-        )
-        return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=UTC)
-    return dt
-
-
-# ---------------------------------------------------------------------------
-# DigiCert renewal
-# ---------------------------------------------------------------------------
-
-
-def _check_digicert(
-    cfg: dict[str, Any],
-    policy: RenewalPolicy,
-) -> list[RenewalResult]:
-    """Check DigiCert certificates for upcoming expiry and renew if required.
-
-    Uses ``list_issued_certificates`` to enumerate all issued certificates, then
-    calls ``duplicate_certificate`` with a freshly generated CSR for those that
-    fall within the renewal window.
-    """
-    from certmesh.certificate_utils import (
-        SubjectInfo,
-        build_csr,
-        csr_to_pem,
-        generate_rsa_private_key,
-    )
-    from certmesh.providers import digicert_client
-
-    digicert_cfg = cfg.get("digicert", {})
-    vault_cfg = cfg.get("vault", {})
-    results: list[RenewalResult] = []
-
-    try:
-        summaries = digicert_client.list_issued_certificates(
-            digicert_cfg, vault_cfg, None, status="issued"
-        )
-    except (DigiCertError, OSError) as exc:
-        logger.error("Failed to list DigiCert certificates", extra={"error": str(exc)})
-        return [
-            RenewalResult(
-                provider="digicert",
-                identifier="*",
-                common_name="*",
-                not_after=None,
-                needs_renewal=False,
-                error=str(exc),
-            )
-        ]
-
-    for cert in summaries:
-        try:
-            not_after: datetime | None = digicert_client._parse_digicert_date(cert.valid_till)
-        except (ValueError, AttributeError):
-            not_after = None
-
-        needs = should_renew(not_after, policy)
-        result = RenewalResult(
-            provider="digicert",
-            identifier=str(cert.certificate_id),
-            common_name=cert.common_name,
-            not_after=not_after,
-            needs_renewal=needs,
-        )
-
-        if needs and not policy.dry_run:
-            try:
-                key_size: int = digicert_cfg.get("certificate", {}).get("key_size", 4096)
-                key = generate_rsa_private_key(key_size)
-                subject = SubjectInfo(common_name=cert.common_name)
-                csr_pem = csr_to_pem(build_csr(key, subject))
-                digicert_client.duplicate_certificate(
-                    digicert_cfg,
-                    vault_cfg,
-                    None,
-                    order_id=cert.order_id,
-                    csr_pem=csr_pem,
-                )
-                result.renewed = True
-                logger.info(
-                    "DigiCert certificate renewed via duplicate",
-                    extra={
-                        "certificate_id": cert.certificate_id,
-                        "order_id": cert.order_id,
-                        "common_name": cert.common_name,
-                    },
-                )
-            except (DigiCertError, OSError, ValueError) as exc:
-                result.error = str(exc)
-                logger.error(
-                    "DigiCert certificate renewal failed",
-                    extra={"certificate_id": cert.certificate_id, "error": str(exc)},
-                )
-
-        results.append(result)
-
-    return results
-
-
-# ---------------------------------------------------------------------------
-# Venafi renewal
-# ---------------------------------------------------------------------------
-
-
-def _check_venafi(
-    cfg: dict[str, Any],
-    policy: RenewalPolicy,
-) -> list[RenewalResult]:
-    """Check Venafi TPP certificates for upcoming expiry and renew if required.
-
-    Authenticates once, enumerates all certificates via ``list_certificates``,
-    and calls ``renew_and_download_certificate`` for those within the renewal window.
-    The authenticated session is always closed on exit.
-    """
-    from certmesh.providers import venafi_client
-
-    venafi_cfg = cfg.get("venafi", {})
-    vault_cfg = cfg.get("vault", {})
-    results: list[RenewalResult] = []
-
-    try:
-        session = venafi_client.authenticate(venafi_cfg, vault_cfg, None)
-    except (VenafiError, OSError) as exc:
-        logger.error("Failed to authenticate with Venafi", extra={"error": str(exc)})
-        return [
-            RenewalResult(
-                provider="venafi",
-                identifier="*",
-                common_name="*",
-                not_after=None,
-                needs_renewal=False,
-                error=str(exc),
-            )
-        ]
-
-    try:
-        summaries = venafi_client.list_certificates(session, venafi_cfg)
-    except (VenafiError, OSError) as exc:
-        session.close()
-        logger.error("Failed to list Venafi certificates", extra={"error": str(exc)})
-        return [
-            RenewalResult(
-                provider="venafi",
-                identifier="*",
-                common_name="*",
-                not_after=None,
-                needs_renewal=False,
-                error=str(exc),
-            )
-        ]
-
-    try:
-        for cert in summaries:
-            not_after = _parse_iso_datetime(cert.approx_not_after)
-            needs = should_renew(not_after, policy)
-            result = RenewalResult(
-                provider="venafi",
-                identifier=cert.guid,
-                common_name=cert.dn,
-                not_after=not_after,
-                needs_renewal=needs,
-            )
-
-            if needs and not policy.dry_run:
-                try:
-                    venafi_client.renew_and_download_certificate(
-                        session,
-                        venafi_cfg,
-                        vault_cfg,
-                        None,
-                        certificate_guid=cert.guid,
-                    )
-                    result.renewed = True
-                    logger.info(
-                        "Venafi certificate renewed",
-                        extra={"guid": cert.guid, "dn": cert.dn},
-                    )
-                except (VenafiError, OSError) as exc:
-                    result.error = str(exc)
-                    logger.error(
-                        "Venafi certificate renewal failed",
-                        extra={"guid": cert.guid, "error": str(exc)},
-                    )
-
-            results.append(result)
-    finally:
-        session.close()
-
-    return results
-
-
-# ---------------------------------------------------------------------------
-# Vault PKI renewal
-# ---------------------------------------------------------------------------
-
-
-def _read_vault_pki_cert(
-    vc: Any,
-    client: Any,
-    pki_cfg: dict[str, Any],
-    serial: str,
-    crypto_x509: Any,
-    name_oid: Any,
-) -> tuple[datetime | None, str] | None:
-    """Read a single Vault PKI certificate and return (not_after, common_name).
-
-    Returns ``None`` if the certificate is revoked and should be skipped.
-    """
+    sans: tuple[str, ...]
+    certificate_id: str
+    reference: str
+    not_before: datetime
+    not_after: datetime
+    failed_at: datetime | None = None
+    failure: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class ReportItem:
+    """What happened to one certificate."""
+
+    name: str
+    provider: str
+    outcome: Outcome
     not_after: datetime | None = None
-    common_name: str = serial
-
-    try:
-        cert_data = vc.read_pki_certificate(client, pki_cfg, serial)
-        if cert_data.get("revocation_time", 0):
-            logger.debug("Skipping revoked Vault PKI certificate", extra={"serial": serial})
-            return None
-        cert_pem: str = cert_data.get("certificate", "")
-        if cert_pem:
-            parsed = crypto_x509.load_pem_x509_certificate(cert_pem.encode())
-            not_after = parsed.not_valid_after_utc
-            cn_attrs = parsed.subject.get_attributes_for_oid(name_oid.COMMON_NAME)
-            if cn_attrs:
-                common_name = cn_attrs[0].value
-    except (VaultError, OSError, ValueError) as exc:
-        logger.warning(
-            "Could not read Vault PKI certificate",
-            extra={"serial": serial, "error": str(exc)},
-        )
-
-    return not_after, common_name
+    message: str = ""
 
 
-def _check_vault_pki(
-    cfg: dict[str, Any],
-    policy: RenewalPolicy,
-) -> list[RenewalResult]:
-    """Check Vault PKI certificates for upcoming expiry and re-issue if required.
+@dataclass(frozen=True, slots=True)
+class Report:
+    """The result of a run."""
 
-    Enumerates serial numbers via ``list_pki_certificates``, reads each certificate
-    to determine expiry and CN, then calls ``issue_certificate`` for those within
-    the renewal window.
+    started_at: datetime
+    finished_at: datetime
+    items: tuple[ReportItem, ...]
+
+    def count(self, outcome: Outcome) -> int:
+        """Number of certificates with this outcome."""
+        return sum(item.outcome == outcome for item in self.items)
+
+
+def inventory(store: Store) -> list[Managed]:
+    """Every certificate this installation looks after."""
+    found = (store.read(key) for key in store.keys(INVENTORY))
+    return [_from_record(record[0]) for record in found if record]
+
+
+def remember(store: Store, issued: Issued) -> None:
+    """Record a delivered certificate, so that it gets renewed."""
+    _write(
+        store,
+        Managed(
+            name=issued.name,
+            provider=issued.provider,
+            common_name=issued.bundle.common_name or issued.bundle.sans[0],
+            sans=issued.bundle.sans,
+            certificate_id=issued.certificate_id,
+            reference=issued.reference,
+            not_before=issued.bundle.not_before,
+            not_after=issued.bundle.not_after,
+        ),
+    )
+
+
+def forget(store: Store, name: str) -> None:
+    """Stop looking after a certificate. The certificate itself stays valid."""
+    store.delete(f"{INVENTORY}/{safe_name(name)}")
+
+
+def issue(app: App, provider_name: str, wanted: IssueRequest, *, csr_pem: str = "") -> Issued:
+    """Issue one certificate, deliver it and take it into the inventory."""
+    for destination in app.destinations():
+        destination.check()
+    provider = app.provider(provider_name)
+    return finish(app, prepare(app.desk(), provider, wanted, csr_pem=csr_pem))
+
+
+def finish(app: App, request: Request, *, max_wait_seconds: float | None = None) -> Issued:
+    """Continue a recorded request to the end. The record goes last."""
+    desk = app.desk()
+    issued = complete(
+        desk,
+        app.provider(request.provider),
+        request,
+        app.deliver,
+        max_wait_seconds=max_wait_seconds,
+    )
+    if request.private_key_pem:  # without the key certmesh cannot renew it
+        remember(desk.store, issued)
+    discard(desk.store, request)
+    return issued
+
+
+def is_due(settings: RenewalSection, item: Managed, now: datetime) -> bool:
+    """Whether so little of the lifetime remains that it is time to renew."""
+    remaining = item.not_after - now
+    if settings.before_expiry_days is not None:
+        return remaining <= timedelta(days=settings.before_expiry_days)
+    return remaining <= (item.not_after - item.not_before) * settings.remaining_fraction
+
+
+def renew(
+    app: App, *, dry_run: bool = False, only: Iterable[str] = (), force: bool = False
+) -> Report:
+    """Renew everything that is due.
+
+    Open requests are finished first. One failure never stops the others.
+    ``only`` limits the run to these names and ``force`` ignores the dates.
     """
-    from cryptography import x509 as crypto_x509
-    from cryptography.x509.oid import NameOID
+    store = app.store()
+    started = app.runtime.now()
+    names = frozenset(map(safe_name, only))
+    if dry_run:
+        items = tuple(_plan(app, store, names, force, started))
+        return Report(started, app.runtime.now(), items)
+    for destination in app.destinations():
+        destination.check()
+    settings = app.settings.renewal
+    deadline = app.runtime.monotonic() + settings.run_deadline_seconds
+    # The lease outlives the deadline, so nothing overlaps with the next run.
+    with lease(store, app.runtime.now, settings.run_deadline_seconds * 1.1):
+        items = tuple(_run(app, store, names, force, started, deadline))
+        _forget_old_requests(app, store, started)
+    return Report(started, app.runtime.now(), items)
 
-    from certmesh.backends import vault_client as vc
 
-    vault_cfg = cfg.get("vault", {})
-    pki_cfg = vault_cfg.get("pki", {})
-    results: list[RenewalResult] = []
+def _run(
+    app: App, store: Store, names: frozenset[str], force: bool, now: datetime, deadline: float
+) -> Iterator[ReportItem]:
+    open_keys: set[str] = set()
+    for request in open_requests(store):
+        if names and request.name not in names:
+            continue
+        open_keys.add(request.key)
+        yield _attempt(app, store, request, None, deadline)
+    renewed = 0
+    for planned, item in _candidates(app, store, names, force, now):
+        if item and pending_key(item.provider, item.name) in open_keys:
+            continue  # already reported
+        if planned.outcome != "due" or item is None:
+            yield planned
+        elif renewed >= app.settings.renewal.max_per_run:
+            yield _outcome(item, "due", "the limit of this run is reached")
+        else:
+            renewed += 1
+            yield _attempt(app, store, None, item, deadline)
 
+
+def _attempt(
+    app: App, store: Store, request: Request | None, item: Managed | None, deadline: float
+) -> ReportItem:
+    subject = request or item
+    assert subject is not None
+    remaining = deadline - app.runtime.monotonic()
+    if remaining <= 0:
+        return ReportItem(subject.name, subject.provider, "pending", message="out of time")
     try:
-        client = vc.get_authenticated_client(vault_cfg)
-    except (VaultError, OSError) as exc:
-        logger.error("Failed to authenticate with Vault", extra={"error": str(exc)})
-        return [
-            RenewalResult(
-                provider="vault-pki",
-                identifier="*",
-                common_name="*",
-                not_after=None,
-                needs_renewal=False,
-                error=str(exc),
-            )
-        ]
-
-    try:
-        serials = vc.list_pki_certificates(client, pki_cfg)
-    except (VaultError, OSError) as exc:
-        logger.error("Failed to list Vault PKI certificates", extra={"error": str(exc)})
-        return [
-            RenewalResult(
-                provider="vault-pki",
-                identifier="*",
-                common_name="*",
-                not_after=None,
-                needs_renewal=False,
-                error=str(exc),
-            )
-        ]
-
-    for serial in serials:
-        cert_info = _read_vault_pki_cert(vc, client, pki_cfg, serial, crypto_x509, NameOID)
-        if cert_info is None:
-            continue  # revoked
-        not_after, common_name = cert_info
-
-        needs = should_renew(not_after, policy)
-        result = RenewalResult(
-            provider="vault-pki",
-            identifier=serial,
-            common_name=common_name,
-            not_after=not_after,
-            needs_renewal=needs,
+        if request is None:
+            assert item is not None
+            wanted = IssueRequest(item.common_name, item.sans, item.name, item.reference)
+            request = prepare(app.desk(), app.provider(item.provider), wanted)
+        wait = min(app.settings.issuance.max_wait_seconds, remaining)
+        issued = finish(app, request, max_wait_seconds=wait)
+    except (StillPendingError, ConflictError) as exc:
+        return ReportItem(subject.name, subject.provider, "pending", message=str(exc))
+    except CertmeshError as exc:
+        logger.exception(
+            "renewal failed", extra={"certificate": subject.name, "provider": subject.provider}
         )
-
-        if needs and not policy.dry_run:
-            try:
-                vc.issue_pki_certificate(client, pki_cfg, common_name)
-                result.renewed = True
-                logger.info(
-                    "Vault PKI certificate re-issued",
-                    extra={"serial": serial, "common_name": common_name},
-                )
-            except (VaultError, OSError) as exc:
-                result.error = str(exc)
-                logger.error(
-                    "Vault PKI certificate renewal failed",
-                    extra={"serial": serial, "error": str(exc)},
-                )
-
-        results.append(result)
-
-    return results
-
-
-# ---------------------------------------------------------------------------
-# Let's Encrypt / ACME renewal
-# ---------------------------------------------------------------------------
-
-
-def _discover_cert_files(cert_dir: Path) -> list[Path]:
-    """Find unique certificate PEM files in the given directory."""
-    candidates = sorted(cert_dir.glob("*_cert.pem")) + sorted(cert_dir.glob("*cert*.pem"))
-    seen: set[Path] = set()
-    unique: list[Path] = []
-    for p in candidates:
-        resolved = p.resolve()
-        if resolved not in seen:
-            seen.add(resolved)
-            unique.append(p)
-    return unique
-
-
-def _check_letsencrypt(
-    cfg: dict[str, Any],
-    policy: RenewalPolicy,
-) -> list[RenewalResult]:
-    """Check Let's Encrypt certificates for upcoming expiry and re-issue if required.
-
-    Since ACME has no list API, this scans previously-persisted certificate
-    files in the configured output directory for approaching expiry.
-    """
-    from pathlib import Path
-
-    from cryptography import x509 as crypto_x509
-    from cryptography.x509.oid import NameOID
-
-    le_cfg = cfg.get("letsencrypt", {})
-    output_cfg = le_cfg.get("output", {})
-    base_path = output_cfg.get("base_path", "")
-    results: list[RenewalResult] = []
-
-    if not base_path:
-        logger.debug("Let's Encrypt output base_path not configured, skipping.")
-        return []
-
-    cert_dir = Path(base_path)
-    if not cert_dir.is_dir():
-        logger.debug(
-            "Let's Encrypt certificate directory does not exist",
-            extra={"path": base_path},
+        if item:
+            _write(store, _with_failure(item, app.runtime.now(), explain(exc)))
+        return ReportItem(
+            subject.name,
+            subject.provider,
+            "failed",
+            getattr(subject, "not_after", None),
+            explain(exc),
         )
-        return []
+    return ReportItem(issued.name, issued.provider, "renewed", issued.bundle.not_after)
 
-    unique_cert_files = _discover_cert_files(cert_dir)
 
-    for cert_path in unique_cert_files:
-        not_after: datetime | None = None
-        common_name: str = cert_path.stem
+def _plan(
+    app: App, store: Store, names: frozenset[str], force: bool, now: datetime
+) -> Iterator[ReportItem]:
+    for request in open_requests(store):
+        if not names or request.name in names:
+            yield ReportItem(request.name, request.provider, "pending", message=request.stage)
+    yield from (planned for planned, _ in _candidates(app, store, names, force, now))
 
+
+def _candidates(
+    app: App, store: Store, names: frozenset[str], force: bool, now: datetime
+) -> Iterator[tuple[ReportItem, Managed | None]]:
+    settings = app.settings.renewal
+    managed = {item.name: item for item in inventory(store)}
+    missing = names - managed.keys()
+    if missing and settings.scope == "managed":
+        raise ConfigurationError(f"not in the inventory: {', '.join(sorted(missing))}")
+    selected = [item for item in managed.values() if not names or item.name in names]
+    if settings.scope == "discovered":
+        found, problems = _discover(app, set(managed))
+        yield from ((problem, None) for problem in problems)
+        selected += [item for item in found if not names or item.name in names]
+    for item in sorted(selected, key=lambda entry: entry.not_after):
+        retry_at = (item.failed_at or datetime.min.replace(tzinfo=UTC)) + timedelta(
+            seconds=settings.retry_after_seconds
+        )
+        if not force and not is_due(settings, item, now):
+            yield _outcome(item, "valid"), item
+        elif not force and item.failed_at and now < retry_at:
+            yield _outcome(item, "deferred", item.failure), item
+        else:
+            yield _outcome(item, "due"), item
+
+
+def _discover(app: App, known: set[str]) -> tuple[list[Managed], list[ReportItem]]:
+    """Certificates the providers list, the newest one per name."""
+    newest: dict[str, Managed] = {}
+    problems: list[ReportItem] = []
+    for name in app.providers:
+        provider = app.provider(name)
+        if provider.submit is None:
+            continue  # AWS renews the certificates it manages by itself
+        if provider.list_certificates is None:
+            problems.append(ReportItem("*", name, "failed", message="cannot list certificates"))
+            continue
         try:
-            cert_pem = cert_path.read_bytes()
-            parsed = crypto_x509.load_pem_x509_certificate(cert_pem)
-            not_after = parsed.not_valid_after_utc
-            cn_attrs = parsed.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
-            if cn_attrs:
-                common_name = cn_attrs[0].value
-        except (OSError, ValueError) as exc:
-            logger.warning(
-                "Could not read Let's Encrypt certificate",
-                extra={"path": str(cert_path), "error": str(exc)},
-            )
+            for found in provider.list_certificates(CertificateQuery()):
+                detail = found
+                if provider.describe and not (found.not_before and found.not_after):
+                    detail = provider.describe(found.id)
+                if not detail.not_before or not detail.not_after:
+                    problems.append(
+                        ReportItem(found.common_name, name, "failed", message="unknown lifetime")
+                    )
+                    continue
+                key = safe_name(detail.common_name or detail.id)
+                current = newest.get(key)
+                if key in known or detail.status in {"revoked", "expired", "canceled"}:
+                    continue
+                if current is None or detail.not_after > current.not_after:
+                    newest[key] = Managed(
+                        name=key,
+                        provider=name,
+                        common_name=detail.common_name,
+                        sans=detail.sans or found.sans,
+                        certificate_id=detail.id,
+                        reference=detail.reference,
+                        not_before=detail.not_before,
+                        not_after=detail.not_after,
+                    )
+        except CertmeshError as exc:
+            logger.exception("discovery failed", extra={"provider": name})
+            problems.append(ReportItem("*", name, "failed", message=explain(exc)))
+    return list(newest.values()), problems
 
-        needs = should_renew(not_after, policy)
-        result = RenewalResult(
-            provider="letsencrypt",
-            identifier=str(cert_path),
-            common_name=common_name,
-            not_after=not_after,
-            needs_renewal=needs,
-        )
 
-        if needs and not policy.dry_run:
-            try:
-                from certmesh.providers import letsencrypt_client
+def _forget_old_requests(app: App, store: Store, now: datetime) -> None:
+    oldest = now - timedelta(days=app.settings.state.request_retention_days)
+    for request in open_requests(store, REQUESTS):
+        finished = request.stage in {"issued", "rejected"}
+        if finished and datetime.fromisoformat(request.updated_at) < oldest:
+            discard(store, request)
 
-                acme_client = letsencrypt_client.create_acme_client(
-                    directory_url=le_cfg.get(
-                        "directory_url", letsencrypt_client.LETSENCRYPT_PRODUCTION
-                    ),
-                    email=le_cfg.get("email"),
-                    agree_tos=le_cfg.get("agree_tos", False),
-                    account_key_path=le_cfg.get("account_key_path"),
-                )
-                letsencrypt_client.request_certificate(
-                    acme_client,
-                    common_name=common_name,
-                    challenge_type=le_cfg.get("challenge_type", "dns-01"),
-                    challenge_handler=None,
-                    timeout=le_cfg.get("timeout", 300),
-                )
-                result.renewed = True
-                logger.info(
-                    "Let's Encrypt certificate renewed",
-                    extra={"common_name": common_name, "path": str(cert_path)},
-                )
-            except (LetsEncryptError, OSError) as exc:
-                result.error = str(exc)
-                logger.error(
-                    "Let's Encrypt certificate renewal failed",
-                    extra={"common_name": common_name, "error": str(exc)},
-                )
 
-        results.append(result)
+def _outcome(item: Managed, outcome: Outcome, message: str = "") -> ReportItem:
+    return ReportItem(item.name, item.provider, outcome, item.not_after, message)
 
-    return results
+
+def _with_failure(item: Managed, when: datetime, failure: str) -> Managed:
+    return replace(item, failed_at=when, failure=failure)
+
+
+def _write(store: Store, item: Managed) -> None:
+    key = f"{INVENTORY}/{item.name}"
+    record = {
+        field: value.isoformat() if isinstance(value, datetime) else value
+        for field, value in asdict(item).items()
+    }
+    current = store.read(key)
+    store.write(key, record, current[1] if current else None)
+
+
+def _from_record(record: dict[str, object]) -> Managed:
+    dates = {
+        field: datetime.fromisoformat(str(record[field])) if record.get(field) else None
+        for field in ("not_before", "not_after", "failed_at")
+    }
+    return Managed(**{**record, **dates, "sans": tuple(record["sans"])})  # type: ignore[arg-type]
