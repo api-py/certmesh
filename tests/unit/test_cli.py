@@ -266,7 +266,7 @@ def test_installed_program_reports_usage_without_a_traceback():
 def test_termination_unwinds_and_releases_the_lease(tmp_path):
     """What ECS and Kubernetes do when they stop a container."""
     program = """
-import signal, sys, time
+import signal, sys
 from certmesh import cli
 from certmesh.state import filesystem_store, lease
 from certmesh.resilience import system_runtime
@@ -274,7 +274,7 @@ from pathlib import Path
 signal.signal(signal.SIGTERM, cli._terminate)
 with lease(filesystem_store(Path(sys.argv[1])), system_runtime().now, 600):
     print("held", flush=True)
-    time.sleep(30)
+    system_runtime().sleep(30)
 """
     process = subprocess.Popen(
         [sys.executable, "-c", program, str(tmp_path)], stdout=subprocess.PIPE, text=True

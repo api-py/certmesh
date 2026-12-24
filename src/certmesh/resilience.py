@@ -66,6 +66,8 @@ class Upstream:
     runtime: Runtime
 
 
+LONGEST_STEP_SECONDS = 1.0
+
 _ends_at: ContextVar[float] = ContextVar("certmesh_ends_at", default=math.inf)
 
 
@@ -87,12 +89,23 @@ def time_left(runtime: Runtime) -> float:
     return _ends_at.get() - runtime.monotonic()
 
 
+def patient_sleep(seconds: float) -> None:
+    """Sleep in short steps.
+
+    A stop signal that arrives right before a sleep begins is noticed only when it
+    ends. In steps that takes a second at most, however long the pause.
+    """
+    until = time.monotonic() + seconds
+    while (left := until - time.monotonic()) > 0:
+        time.sleep(min(left, LONGEST_STEP_SECONDS))
+
+
 def system_runtime() -> Runtime:
     """The real clock."""
     return Runtime(
         now=lambda: datetime.now(UTC),
         monotonic=time.monotonic,
-        sleep=time.sleep,
+        sleep=patient_sleep,
         random=random.random,
     )
 

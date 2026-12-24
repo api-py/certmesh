@@ -53,3 +53,4 @@ The review before the release also found and fixed these:
 * The web UI and its settings.
 * The API key exchange and the rate limiter inside the API.
 * Python 3.10, 3.11 and 3.12.
+* A stop signal right before a long pause was noticed only at its end.
