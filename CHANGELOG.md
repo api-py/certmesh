@@ -43,6 +43,7 @@ The review before the release also found and fixed these:
 * A refusal after an unclear attempt deleted the private key of an order that may exist.
 * Many open requests, or a listing without an end, could keep due certificates from being renewed.
 * A certificate that nobody renewed counted as a success until it had expired.
+* A stop signal right before a long pause was noticed only at its end.
 * A single `404`, for example from a proxy, gave up an accepted request.
 * An authority that hangs could take every thread of the API, the readiness probe included.
 * The API answered `401` while the identity provider was down. It now answers `503`.
@@ -53,4 +54,3 @@ The review before the release also found and fixed these:
 * The web UI and its settings.
 * The API key exchange and the rate limiter inside the API.
 * Python 3.10, 3.11 and 3.12.
-* A stop signal right before a long pause was noticed only at its end.
