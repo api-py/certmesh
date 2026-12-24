@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Iterable, Iterator
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, fields, replace
 from datetime import UTC, datetime, timedelta
+from itertools import zip_longest
 from typing import Literal
 
 from certmesh.app import App
@@ -24,12 +25,15 @@ from certmesh.issuance import (
     pending_key,
     prepare,
 )
-from certmesh.models import CertificateQuery, IssueRequest
+from certmesh.models import CertificateQuery, IssueRequest, Provider
+from certmesh.resilience import time_limit
 from certmesh.state import Store, lease
 
 logger = logging.getLogger(__name__)
 
 INVENTORY = "inventory"
+LONGEST_WINDOW = 2 / 3
+DISCOVERY_SHARE = 0.25
 Outcome = Literal["renewed", "due", "valid", "pending", "deferred", "failed"]
 
 
@@ -72,11 +76,31 @@ class Report:
         """Number of certificates with this outcome."""
         return sum(item.outcome == outcome for item in self.items)
 
+    @property
+    def successful(self) -> bool:
+        """False while any certificate has a problem, also one that waits for its next attempt."""
+        return not self.count("failed") and not self.count("deferred")
+
 
 def inventory(store: Store) -> list[Managed]:
     """Every certificate this installation looks after."""
-    found = (store.read(key) for key in store.keys(INVENTORY))
-    return [_from_record(record[0]) for record in found if record]
+    return _read_inventory(store)[0]
+
+
+def _read_inventory(store: Store) -> tuple[list[Managed], list[ReportItem]]:
+    """The inventory, and a failure for each record that cannot be read."""
+    items, damaged = [], []
+    for key in store.keys(INVENTORY):
+        record = store.read(key)
+        if record is None:
+            continue
+        try:
+            items.append(_from_record(record[0]))
+        except (KeyError, TypeError, ValueError):
+            logger.error("inventory record is damaged", extra={"record": key})
+            name = key.removeprefix(f"{INVENTORY}/")
+            damaged.append(ReportItem(name, "", "failed", message="its record is damaged"))
+    return items, damaged
 
 
 def remember(store: Store, issued: Issued) -> None:
@@ -121,16 +145,24 @@ def finish(app: App, request: Request, *, max_wait_seconds: float | None = None)
     )
     if request.private_key_pem:  # without the key certmesh cannot renew it
         remember(desk.store, issued)
-    discard(desk.store, request)
+    try:
+        discard(desk.store, request)
+    except CertmeshError as exc:  # the certificate is in place, the next run cleans up
+        logger.warning("request not removed", extra={"request": request.key, "reason": str(exc)})
     return issued
 
 
 def is_due(settings: RenewalSection, item: Managed, now: datetime) -> bool:
     """Whether so little of the lifetime remains that it is time to renew."""
-    remaining = item.not_after - now
-    if settings.before_expiry_days is not None:
-        return remaining <= timedelta(days=settings.before_expiry_days)
-    return remaining <= (item.not_after - item.not_before) * settings.remaining_fraction
+    return item.not_after - now <= _window(settings, item)
+
+
+def _window(settings: RenewalSection, item: Managed) -> timedelta:
+    """The last part of the lifetime, in which a certificate is renewed."""
+    lifetime = item.not_after - item.not_before
+    if settings.before_expiry_days is None:
+        return lifetime * settings.remaining_fraction
+    return min(timedelta(days=settings.before_expiry_days), lifetime * LONGEST_WINDOW)
 
 
 def renew(
@@ -151,10 +183,17 @@ def renew(
         destination.check()
     settings = app.settings.renewal
     deadline = app.runtime.monotonic() + settings.run_deadline_seconds
-    # The lease outlives the deadline, so nothing overlaps with the next run.
-    with lease(store, app.runtime.now, settings.run_deadline_seconds * 1.1):
+    # The last step may start right before the deadline. The lease outlives it as well.
+    last_step = 2 * max(
+        app.settings.resilience.operation_deadline_seconds,
+        app.settings.venafi.operation_deadline_seconds,
+    )
+    with lease(store, app.runtime.now, settings.run_deadline_seconds + last_step):
         items = tuple(_run(app, store, names, force, started, deadline))
-        _forget_old_requests(app, store, started)
+        try:
+            _forget_old_requests(app, store, started)
+        except CertmeshError as exc:  # the report matters more
+            logger.warning("old requests not removed", extra={"reason": str(exc)})
     return Report(started, app.runtime.now(), items)
 
 
@@ -172,27 +211,42 @@ def _run(
     app: App, store: Store, names: frozenset[str], force: bool, now: datetime, deadline: float
 ) -> Iterator[ReportItem]:
     """Start everything first and wait afterwards, so that a slow order delays no other."""
-    managed = {pending_key(item.provider, item.name): item for item in inventory(store)}
-    reports: dict[Job, ReportItem] = {}
-    for request in open_requests(store):
-        if not names or request.name in names:
-            job = Job(request.key, request.name, request.provider, managed.get(request.key))
-            reports[job] = _look(app, store, job, deadline)
-    looked_at = {job.key for job in reports}
-    started = 0
-    for planned, item in _candidates(app, store, names, force, now):
-        if item and pending_key(item.provider, item.name) in looked_at:
-            continue  # already reported
+    items, damaged = _read_inventory(store)
+    yield from damaged
+    managed = {pending_key(item.provider, item.name): item for item in items}
+    # In a different order each time, so that nobody is always the last.
+    looks = [
+        Job(request.key, request.name, request.provider, managed.get(request.key))
+        for request in sorted(open_requests(store), key=lambda _: app.runtime.random())
+        if not names or request.name in names
+    ]
+    open_keys = {job.key for job in looks}
+    until = app.runtime.monotonic() + app.settings.renewal.run_deadline_seconds * DISCOVERY_SHARE
+    with time_limit(until):
+        candidates = list(_candidates(app, items, names, force, now, {job.name for job in looks}))
+    starts: list[tuple[Job, Managed]] = []
+    for planned, item in candidates:
+        if item and pending_key(item.provider, item.name) in open_keys:
+            continue  # reported below
         if planned.outcome != "due" or item is None:
-            yield planned
-        elif started >= app.settings.renewal.max_per_run:
-            yield _outcome(item, "due", "the limit of this run is reached")
+            yield _judge(app, item, planned)
+        elif len(starts) >= app.settings.renewal.max_per_run:
+            limited = _outcome(item, "due", "the limit of this run is reached")
+            yield _judge(app, item, limited)
         else:
-            started += 1
-            job = Job(pending_key(item.provider, item.name), item.name, item.provider, item)
-            reports[job] = _start(app, store, job, item, deadline)
+            key = pending_key(item.provider, item.name)
+            starts.append((Job(key, item.name, item.provider, item), item))
+    reports: dict[Job, ReportItem] = {}
+    # In turn, and with time left to collect what was started, so that neither many open
+    # requests nor many due certificates take the whole run.
+    halfway = (app.runtime.monotonic() + deadline) / 2
+    for start, look in zip_longest(starts, looks):
+        if start:
+            reports[start[0]] = _start(app, store, start[0], start[1], deadline)
+        if look:
+            reports[look] = _look(app, store, look, halfway)
     _wait(app, store, reports, deadline)
-    yield from (_overdue(job, report, app.runtime.now()) for job, report in reports.items())
+    yield from (_judge(app, job.item, report) for job, report in reports.items())
 
 
 def _start(app: App, store: Store, job: Job, item: Managed, deadline: float) -> ReportItem:
@@ -226,7 +280,7 @@ def _step(app: App, store: Store, job: Job, find: Callable[[], Request | None]) 
     try:
         request = find()
         if request is None:
-            return _of(job, "deferred", "another process finished this request")
+            return _of(job, "due", "another process finished this request")
         issued = finish(app, request, max_wait_seconds=0)
     except (StillPendingError, ConflictError) as exc:
         return _of(job, "pending", str(exc))
@@ -241,8 +295,11 @@ def _step(app: App, store: Store, job: Job, find: Callable[[], Request | None]) 
 
 
 def _note_failure(store: Store, item: Managed) -> None:
+    """Remember a failure, unless the certificate was replaced in the meantime."""
     try:
-        _write(store, item)
+        current = store.read(f"{INVENTORY}/{item.name}")
+        if current is None or current[0].get("reference") == item.reference:
+            _write(store, item)
     except CertmeshError as exc:
         logger.warning("failure not recorded", extra={"reason": str(exc)})
 
@@ -252,35 +309,48 @@ def _of(job: Job, outcome: Outcome, message: str) -> ReportItem:
     return ReportItem(job.name, job.provider, outcome, not_after, message)
 
 
-def _overdue(job: Job, report: ReportItem, now: datetime) -> ReportItem:
-    """An order that is still pending when its certificate has expired is a failure."""
-    if report.outcome == "pending" and job.item and job.item.not_after <= now:
-        return replace(
-            report, outcome="failed", message=f"expired while waiting: {report.message}"
-        )
-    return report
+def _judge(app: App, item: Managed | None, report: ReportItem) -> ReportItem:
+    """Raise the alarm while there is still time.
+
+    Half of the window for the renewal is over, and the certificate is not renewed.
+    """
+    if item is None or report.outcome not in {"due", "pending", "deferred"}:
+        return report
+    remaining = item.not_after - app.runtime.now()
+    if remaining > _window(app.settings.renewal, item) / 2:
+        return report
+    left = f"{remaining.days} days left" if remaining > timedelta() else "expired"
+    return replace(report, outcome="failed", message=f"{left}, {report.message or report.outcome}")
 
 
 def _plan(
     app: App, store: Store, names: frozenset[str], force: bool, now: datetime
 ) -> Iterator[ReportItem]:
-    for request in open_requests(store):
-        if not names or request.name in names:
-            yield ReportItem(request.name, request.provider, "pending", message=request.stage)
-    yield from (planned for planned, _ in _candidates(app, store, names, force, now))
+    items, damaged = _read_inventory(store)
+    yield from damaged
+    waiting = [item for item in open_requests(store) if not names or item.name in names]
+    for request in waiting:
+        yield ReportItem(request.name, request.provider, "pending", message=request.stage)
+    open_names = {request.name for request in waiting}
+    yield from (planned for planned, _ in _candidates(app, items, names, force, now, open_names))
 
 
 def _candidates(
-    app: App, store: Store, names: frozenset[str], force: bool, now: datetime
+    app: App,
+    items: list[Managed],
+    names: frozenset[str],
+    force: bool,
+    now: datetime,
+    open_names: set[str],
 ) -> Iterator[tuple[ReportItem, Managed | None]]:
     settings = app.settings.renewal
-    managed = {item.name: item for item in inventory(store)}
-    missing = names - managed.keys()
+    managed = {item.name: item for item in items}
+    missing = names - managed.keys() - open_names
     if missing and settings.scope == "managed":
         raise ConfigurationError(f"not in the inventory: {', '.join(sorted(missing))}")
     selected = [item for item in managed.values() if not names or item.name in names]
     if settings.scope == "discovered":
-        found, problems = _discover(app, set(managed))
+        found, problems = _discover(app, items)
         yield from ((problem, None) for problem in problems)
         selected += [item for item in found if not names or item.name in names]
     never = datetime.min.replace(tzinfo=UTC)
@@ -295,45 +365,62 @@ def _candidates(
             yield _outcome(item, "due"), item
 
 
-def _discover(app: App, known: set[str]) -> tuple[list[Managed], list[ReportItem]]:
-    """Certificates the providers list, the newest one per name."""
-    newest: dict[str, Managed] = {}
+def _discover(app: App, managed: list[Managed]) -> tuple[list[Managed], list[ReportItem]]:
+    """Certificates the providers list and nobody manages yet, the newest one per name."""
+    found: list[Managed] = []
     problems: list[ReportItem] = []
+    known = {item.name for item in managed}
+    known_ids = {(item.provider, item.certificate_id) for item in managed}
     for name in app.providers:
-        provider = app.provider(name)
-        if provider.submit is None:
-            continue  # AWS renews the certificates it manages by itself
-        if provider.list_certificates is None:
-            problems.append(ReportItem("*", name, "failed", message="cannot list certificates"))
-            continue
         try:
-            for found in provider.list_certificates(CertificateQuery()):
-                detail = found
-                if provider.describe and not (found.not_before and found.not_after):
-                    detail = provider.describe(found.id)
-                if not detail.not_before or not detail.not_after:
-                    problems.append(
-                        ReportItem(found.common_name, name, "failed", message="unknown lifetime")
-                    )
-                    continue
-                key = safe_name(detail.common_name or detail.id)
-                current = newest.get(key)
-                if key in known or detail.status in {"revoked", "expired", "canceled"}:
-                    continue
-                if current is None or detail.not_after > current.not_after:
-                    newest[key] = Managed(
-                        name=key,
-                        provider=name,
-                        common_name=detail.common_name,
-                        sans=detail.sans or found.sans,
-                        certificate_id=detail.id,
-                        reference=detail.reference,
-                        not_before=detail.not_before,
-                        not_after=detail.not_after,
-                    )
+            newest, unclear = _newest(name, app.provider(name))
         except CertmeshError as exc:
+            # An incomplete list could make an old certificate look like the newest one.
             logger.exception("discovery failed", extra={"provider": name})
             problems.append(ReportItem("*", name, "failed", message=explain(exc)))
+            continue
+        problems += unclear
+        fresh = [
+            item
+            for item in newest
+            if item.name not in known and (name, item.certificate_id) not in known_ids
+        ]
+        found += fresh
+        known |= {item.name for item in fresh}
+    return found, problems
+
+
+def _newest(name: str, provider: Provider) -> tuple[list[Managed], list[ReportItem]]:
+    newest: dict[str, Managed] = {}
+    problems: list[ReportItem] = []
+    if provider.submit is None:
+        return [], []  # AWS renews the certificates it manages by itself
+    if provider.list_certificates is None:
+        return [], [ReportItem("*", name, "failed", message="cannot list certificates")]
+    for listed in provider.list_certificates(CertificateQuery()):
+        detail = listed
+        if provider.describe and not (listed.not_before and listed.not_after):
+            detail = provider.describe(listed.id)
+        if not detail.not_before or not detail.not_after:
+            problems.append(
+                ReportItem(listed.common_name, name, "failed", message="unknown lifetime")
+            )
+            continue
+        key = safe_name(detail.common_name or detail.id)
+        current = newest.get(key)
+        if detail.status in {"revoked", "expired", "canceled"}:
+            continue
+        if current is None or detail.not_after > current.not_after:
+            newest[key] = Managed(
+                name=key,
+                provider=name,
+                common_name=detail.common_name,
+                sans=detail.sans or listed.sans,
+                certificate_id=detail.id,
+                reference=detail.reference,
+                not_before=detail.not_before,
+                not_after=detail.not_after,
+            )
     return list(newest.values()), problems
 
 
@@ -368,4 +455,9 @@ def _from_record(record: dict[str, object]) -> Managed:
         field: datetime.fromisoformat(str(record[field])) if record.get(field) else None
         for field in ("not_before", "not_after", "failed_at")
     }
-    return Managed(**{**record, **dates, "sans": tuple(record["sans"])})  # type: ignore[arg-type]
+    names = {field.name for field in fields(Managed)}  # a newer version may have written more
+    kept = {name: value for name, value in record.items() if name in names}
+    item = Managed(**{**kept, **dates, "sans": tuple(record["sans"])})  # type: ignore[arg-type]
+    if not item.not_before or not item.not_after:
+        raise ValueError("a date is missing")
+    return item

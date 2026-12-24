@@ -95,6 +95,7 @@ class Provider:
     a second identical request costs nothing. ``submit_seconds`` bounds a
     submission with everything it needs, such as a login. After the longer
     ``settle_seconds`` it is certainly over and its outcome can be looked up.
+    ``check`` raises when the settings or the credentials cannot work.
     """
 
     name: str
@@ -105,6 +106,7 @@ class Provider:
     find: Callable[[str, IssueRequest], str | None] | None = None
     download: Callable[[str], str] | None = None
     revoke: Callable[[str, RevocationReason, str], None] | None = None
+    check: Callable[[], None] | None = None
     repeatable: bool = False
     submit_seconds: float = math.inf
     settle_seconds: float = 0.0

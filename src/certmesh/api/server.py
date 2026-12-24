@@ -9,12 +9,14 @@ import ipaddress
 import logging
 import math
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from itertools import islice
 from typing import Annotated, Any, Literal
 
 import requests
+from anyio import CapacityLimiter, to_thread
 from fastapi import BackgroundTasks, Depends, FastAPI, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, PlainTextResponse
@@ -36,6 +38,7 @@ from certmesh.errors import (
     ConflictError,
     InputError,
     NotFoundError,
+    NotSentError,
     OutcomeUnknownError,
     RejectedError,
     TransientError,
@@ -43,8 +46,8 @@ from certmesh.errors import (
 )
 from certmesh.issuance import REQUESTS, Desk, advance, discard, explain, load, prepare, save
 from certmesh.issuance import Request as Recorded
-from certmesh.models import Certificate, CertificateQuery, IssueRequest, RevocationReason
-from certmesh.resilience import make_upstream
+from certmesh.models import Certificate, CertificateQuery, IssueRequest, Provider, RevocationReason
+from certmesh.resilience import make_upstream, time_limit
 from certmesh.transport import make_send
 
 logger = logging.getLogger(__name__)
@@ -130,6 +133,8 @@ def create_api(app: App, registry: CollectorRegistry | None = None) -> FastAPI:
     may_revoke = [allow(settings.auth.admin_scope)]
     work = _worker(app, metrics)
     ready = _readiness(app)
+    own_thread = CapacityLimiter(1)
+    direct = _gate(settings.direct_requests)
 
     @api.get("/healthz")
     async def healthz() -> dict[str, str]:
@@ -137,9 +142,12 @@ def create_api(app: App, registry: CollectorRegistry | None = None) -> FastAPI:
         return {"status": "ok", "version": __version__}
 
     @api.get("/readyz")
-    def readyz() -> JSONResponse:
-        """The record store is reachable. Checked at most once per interval."""
-        problem = ready()
+    async def readyz() -> JSONResponse:
+        """The record store is reachable. Checked at most once per interval.
+
+        The check has a thread of its own, so slow authorities cannot delay it.
+        """
+        problem = await to_thread.run_sync(ready, limiter=own_thread, abandon_on_cancel=True)
         return JSONResponse(
             {"status": "unavailable" if problem else "ok"}, status_code=503 if problem else 200
         )
@@ -157,8 +165,9 @@ def create_api(app: App, registry: CollectorRegistry | None = None) -> FastAPI:
         limit: Annotated[int, Query(ge=1, le=MAX_LISTED)] = MAX_LISTED,
     ) -> CertificateList:
         """Certificates of one provider."""
-        operation = supported(app.provider(provider).list_certificates, provider, "listing")
-        found = list(islice(operation(CertificateQuery(common_name, status)), limit + 1))
+        operation = supported(provider_of(app, provider).list_certificates, provider, "listing")
+        with direct():
+            found = list(islice(operation(CertificateQuery(common_name, status)), limit + 1))
         return CertificateList(items=found[:limit], truncated=len(found) > limit)
 
     @api.get(
@@ -172,11 +181,15 @@ def create_api(app: App, registry: CollectorRegistry | None = None) -> FastAPI:
         output: Annotated[Literal["json", "pem"], Query(alias="format")] = "json",
     ) -> Certificate | PlainTextResponse:
         """One certificate, described as JSON or as PEM."""
-        source = app.provider(provider)
+        source = provider_of(app, provider)
         if output == "pem":
             download = supported(source.download, provider, "downloading")
-            return PlainTextResponse(download(certificate_id), media_type="application/x-pem-file")
-        return supported(source.describe, provider, "describing")(certificate_id)
+            with direct():
+                text = download(certificate_id)
+            return PlainTextResponse(text, media_type="application/x-pem-file")
+        describe = supported(source.describe, provider, "describing")
+        with direct():
+            return describe(certificate_id)
 
     @api.post("/v1/requests", dependencies=may_write, status_code=202)
     def create(body: NewRequest, tasks: BackgroundTasks) -> RequestView:
@@ -193,7 +206,7 @@ def create_api(app: App, registry: CollectorRegistry | None = None) -> FastAPI:
             renewal_of=parent.reference if parent else body.renewal_of,
         )
         recorded = prepare(
-            app.desk(), app.provider(body.provider), wanted, csr_pem=body.csr, key=key
+            app.desk(), provider_of(app, body.provider), wanted, csr_pem=body.csr, key=key
         )
         tasks.add_task(work, key)
         return _view(recorded)
@@ -213,8 +226,9 @@ def create_api(app: App, registry: CollectorRegistry | None = None) -> FastAPI:
     @api.post("/v1/revocations", dependencies=may_revoke, status_code=204)
     def revoke(body: Revocation) -> Response:
         """Revoke a certificate."""
-        operation = supported(app.provider(body.provider).revoke, body.provider, "revoking")
-        operation(body.certificate_id, body.reason, body.comment)
+        operation = supported(provider_of(app, body.provider).revoke, body.provider, "revoking")
+        with direct():
+            operation(body.certificate_id, body.reason, body.comment)
         logger.warning(
             "certificate revoked",
             extra={
@@ -241,6 +255,29 @@ def _one_line(value: str) -> str:
 
 class MissingScopeError(CertmeshError):
     """The token is valid but lacks the scope for this operation."""
+
+
+def provider_of(app: App, name: str) -> Provider:
+    """The provider, or an answer the client can act on when it is not enabled here."""
+    if name not in app.providers and not app.settings.remote.url:
+        raise InputError(f"provider {name} is not enabled on this server")
+    return app.provider(name)
+
+
+def _gate(limit: int) -> Callable[[], AbstractContextManager[None]]:
+    """Let only so many callers wait for an authority. The others are told to come back."""
+    places = threading.BoundedSemaphore(limit)
+
+    @contextmanager
+    def enter() -> Iterator[None]:
+        if not places.acquire(blocking=False):
+            raise NotSentError("too many requests are waiting for an authority")
+        try:
+            yield
+        finally:
+            places.release()
+
+    return enter
 
 
 def supported[T](operation: T | None, provider: str, action: str) -> T:
@@ -358,7 +395,8 @@ def _readiness(app: App) -> Callable[[], str]:
             now = app.runtime.monotonic()
             if now - checked_at >= app.settings.api.readiness_interval_seconds:
                 try:
-                    app.store().check()
+                    with time_limit(now + app.settings.api.readiness_interval_seconds):
+                        app.store().check()
                     problem = ""
                 except CertmeshError as exc:
                     problem = explain(exc)

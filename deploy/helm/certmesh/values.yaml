@@ -24,7 +24,8 @@ config:
 # Secrets with credentials such as CM_VENAFI_PASSWORD, mapped to the environment.
 existingSecrets: []
 
-# Extra environment, volumes and mounts, for example a private CA bundle.
+# Extra environment, volumes and mounts, for example a private CA bundle. Files as
+# state or destination need a volume that all pods share, mounted at /data.
 env: []
 volumes: []
 volumeMounts: []
@@ -54,7 +55,7 @@ renew:
   schedule: "17 */6 * * *"
   timeZone: Etc/UTC
   suspend: false
-  # Leave above config.renewal.run_deadline_seconds.
+  # Must be above config.renewal.run_deadline_seconds.
   activeDeadlineSeconds: 3600
   backoffLimit: 1
   successfulJobsHistoryLimit: 1

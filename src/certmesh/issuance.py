@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import datetime, timedelta
 from typing import Any, Literal
 
@@ -36,6 +36,7 @@ from certmesh.errors import (
     RejectedError,
     StillPendingError,
     TransientError,
+    ValidationError,
 )
 from certmesh.files import safe_name
 from certmesh.models import Bundle, IssueRequest, Provider, Submission
@@ -46,6 +47,7 @@ logger = logging.getLogger(__name__)
 
 PENDING = "pending"
 REQUESTS = "requests"
+CLOCK_TOLERANCE = timedelta(days=1)
 REFUSALS = (AuthenticationError, ConfigurationError, NotFoundError, RejectedError)
 
 Stage = Literal["pending", "submitted", "issued", "rejected"]
@@ -73,6 +75,7 @@ class Request:
     certificate_pem: str = ""
     message: str = ""
     renewal_reference: str = ""
+    doubted_at: str = ""
     version: str = field(default="", compare=False)
 
 
@@ -168,21 +171,30 @@ def advance(
     if request.stage == "pending":
         return _submit(desk, provider, request, refused)
     if request.stage == "submitted":
-        return _record_answer(desk, request, _look(desk, provider, request))
+        return _look(desk, provider, request)
     return request
 
 
-def _look(desk: Desk, provider: Provider, request: Request) -> Submission:
-    """Ask for the state. A request the authority no longer knows will never be issued."""
+def _look(desk: Desk, provider: Provider, request: Request) -> Request:
+    """Ask for the state.
+
+    A request that cannot be found may be new, or a proxy may answer in place of
+    the authority. Only when that lasts is the request given up.
+    """
     assert provider.poll is not None
     try:
-        return provider.poll(request.reference, request.csr_pem)
+        answer = provider.poll(request.reference, request.csr_pem)
     except NotFoundError as exc:
-        age = desk.runtime.now() - datetime.fromisoformat(request.updated_at)
-        patience = max(provider.settle_seconds, desk.settings.poll_interval_seconds)
-        if age <= timedelta(seconds=patience):  # it may not be visible yet
-            raise TransientError(f"{provider.name}: not visible yet, {exc}") from exc
-        return Submission(request.reference, "rejected", message=f"no longer known, {exc}")
+        now = desk.runtime.now()
+        since = request.doubted_at or now.isoformat()
+        message = f"not found since {since}, {exc}"
+        if now - datetime.fromisoformat(since) >= timedelta(seconds=desk.settings.doubt_seconds):
+            answer = Submission(request.reference, "rejected", message=message)
+        elif request.doubted_at:
+            return request
+        else:
+            return save(desk, request, doubted_at=since, message=message)
+    return _record_answer(desk, request, answer)
 
 
 def complete(
@@ -196,22 +208,26 @@ def complete(
     """Drive a request to the end: issued, verified, delivered and forgotten."""
     wait = desk.settings.max_wait_seconds if max_wait_seconds is None else max_wait_seconds
     deadline = desk.runtime.monotonic() + wait
+    trouble = ""
     while request.stage in {"pending", "submitted"}:
         fresh = request.stage == "pending"
         try:
             request = advance(desk, provider, request)
+            trouble = request.message
         except (TransientError, OutcomeUnknownError) as exc:
             if fresh:
                 raise
             # The authority has the request. A failed look must not end the wait.
-            logger.warning("poll failed", extra={"request": request.key, "reason": str(exc)})
+            trouble = str(exc)
+            logger.warning("poll failed", extra={"request": request.key, "reason": trouble})
         if request.stage != "submitted":
             continue
         pause = desk.settings.poll_interval_seconds
         if desk.runtime.monotonic() + pause > deadline:
             raise StillPendingError(
-                f"{provider.name} has not issued {request.common_name} yet. The request is "
-                'recorded, "certmesh resume" continues it.'
+                f"{provider.name} has not issued {request.common_name} yet"
+                f"{trouble and f' ({trouble})'}. The request is recorded, "
+                '"certmesh resume" continues it.'
             )
         desk.runtime.sleep(pause)
     if request.stage == "rejected":
@@ -248,13 +264,22 @@ def load(store: Store, key: str) -> Request | None:
     found = store.read(key)
     if found is None:
         return None
-    content: dict[str, Any] = {**found[0], "sans": tuple(found[0]["sans"])}
-    return Request(**content, version=found[1])
+    names = {field.name for field in fields(Request)}  # a newer version may have written more
+    try:
+        content: dict[str, Any] = {name: found[0][name] for name in names & found[0].keys()}
+        return Request(**{**content, "sans": tuple(content["sans"]), "version": found[1]})
+    except (KeyError, TypeError) as exc:
+        raise ValidationError(f"the record {key} is damaged") from exc
 
 
 def open_requests(store: Store, prefix: str = PENDING) -> list[Request]:
     """Every recorded request below ``prefix``."""
-    found = (load(store, key) for key in store.keys(prefix))
+    found = []
+    for key in store.keys(prefix):
+        try:
+            found.append(load(store, key))
+        except ValidationError as exc:  # must not hide the others
+            logger.error("request skipped", extra={"reason": str(exc)})
     return [request for request in found if request is not None]
 
 
@@ -267,7 +292,9 @@ def _submit(desk: Desk, provider: Provider, request: Request, refused: Refused) 
     assert provider.submit is not None
     now = desk.runtime.now()
     uncertain = bool(request.busy_until)
-    if uncertain and datetime.fromisoformat(request.busy_until) > now:
+    # A claim further ahead than any could be was written while the clock was wrong.
+    longest = timedelta(seconds=provider.settle_seconds) + CLOCK_TOLERANCE
+    if uncertain and now < datetime.fromisoformat(request.busy_until) <= now + longest:
         raise ConflictError(
             f"the request for {request.common_name} may still be under way, "
             f"it can be continued after {request.busy_until}"
@@ -297,14 +324,25 @@ def _submit(desk: Desk, provider: Provider, request: Request, refused: Refused) 
             answer = provider.submit(request.csr_pem, wanted)
     except OutcomeUnknownError:
         raise
-    except TransientError as exc:
-        if exc.not_processed:
+    except (TransientError, *REFUSALS) as exc:
+        if _certainly_refused(desk, claimed, exc, uncertain=uncertain):
             refused(desk, claimed, exc)
         raise
-    except REFUSALS as exc:
-        refused(desk, claimed, exc)
-        raise
     return _record_answer(desk, claimed, answer)
+
+
+def _certainly_refused(
+    desk: Desk, request: Request, exc: CertmeshError, *, uncertain: bool
+) -> bool:
+    """Whether no attempt can have reached the authority, so the key may go."""
+    if isinstance(exc, TransientError) and not exc.not_processed:
+        return False
+    if not uncertain and not exc.unclear:
+        return True
+    # An earlier attempt may have got through. Only a lasting refusal ends that doubt.
+    age = desk.runtime.now() - datetime.fromisoformat(request.created_at)
+    lasting = age >= timedelta(seconds=desk.settings.doubt_seconds)
+    return lasting and isinstance(exc, RejectedError)
 
 
 def _record_answer(desk: Desk, request: Request, answer: Submission) -> Request:
@@ -313,6 +351,7 @@ def _record_answer(desk: Desk, request: Request, answer: Submission) -> Request:
         "certificate_id": answer.certificate_id or request.certificate_id,
         "message": answer.message,
         "renewal_reference": answer.renewal_reference,
+        "doubted_at": "",
     }
     if answer.state == "issued":
         bundle_for_csr(answer.pem, request.csr_pem, request.private_key_pem)

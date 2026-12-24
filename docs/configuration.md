@@ -46,6 +46,7 @@ you add `_FILE` to the name, which suits mounted secrets.
 | --- | --- | --- | --- |
 | `http.connect_timeout_seconds` | `CM_HTTP_CONNECT_TIMEOUT_SECONDS` | `5.0` |  |
 | `http.read_timeout_seconds` | `CM_HTTP_READ_TIMEOUT_SECONDS` | `30.0` |  |
+| `http.max_answer_bytes` | `CM_HTTP_MAX_ANSWER_BYTES` | `33554432` | A larger answer is refused before it fills the memory. |
 
 ## issuance
 
@@ -54,6 +55,7 @@ you add `_FILE` to the name, which suits mounted secrets.
 | `issuance.key_type` | `CM_ISSUANCE_KEY_TYPE` | `rsa-2048` | rsa-2048, rsa-3072, rsa-4096, ec-p256 or ec-p384. |
 | `issuance.poll_interval_seconds` | `CM_ISSUANCE_POLL_INTERVAL_SECONDS` | `10.0` | Pause between checks while the authority works on a request. |
 | `issuance.max_wait_seconds` | `CM_ISSUANCE_MAX_WAIT_SECONDS` | `900.0` | Give up waiting after this time. The request stays recorded and "certmesh resume" picks it up. |
+| `issuance.doubt_seconds` | `CM_ISSUANCE_DOUBT_SECONDS` | `86400.0` | A request that the authority does not find, or refuses after an unclear attempt, keeps its key for this long. Then it is given up and replaced. |
 | `issuance.subject.organisation` | `CM_ISSUANCE_SUBJECT_ORGANISATION` | `""` |  |
 | `issuance.subject.organisational_unit` | `CM_ISSUANCE_SUBJECT_ORGANISATIONAL_UNIT` | `""` |  |
 | `issuance.subject.locality` | `CM_ISSUANCE_SUBJECT_LOCALITY` | `""` |  |
@@ -65,11 +67,11 @@ you add `_FILE` to the name, which suits mounted secrets.
 | Setting | Variable | Default | Meaning |
 | --- | --- | --- | --- |
 | `renewal.remaining_fraction` | `CM_RENEWAL_REMAINING_FRACTION` | `0.3333` | Renew when this fraction of the lifetime remains. |
-| `renewal.before_expiry_days` | `CM_RENEWAL_BEFORE_EXPIRY_DAYS` | `null` | A fixed threshold in days. When set it replaces the fraction. |
+| `renewal.before_expiry_days` | `CM_RENEWAL_BEFORE_EXPIRY_DAYS` | `null` | A fixed threshold in days. When set it replaces the fraction. It never exceeds two thirds of the lifetime, or every run would renew again. |
 | `renewal.scope` | `CM_RENEWAL_SCOPE` | `managed` | managed: certificates this installation issued. discovered: every certificate the provider lists. |
 | `renewal.max_per_run` | `CM_RENEWAL_MAX_PER_RUN` | `50` | Upper limit of renewals per run. |
 | `renewal.retry_after_seconds` | `CM_RENEWAL_RETRY_AFTER_SECONDS` | `3600` | A failed certificate is left alone for this long. |
-| `renewal.run_deadline_seconds` | `CM_RENEWAL_RUN_DEADLINE_SECONDS` | `3300` | Total time a run may take. It is also the lifetime of the run lease. |
+| `renewal.run_deadline_seconds` | `CM_RENEWAL_RUN_DEADLINE_SECONDS` | `3300` | Total time a run may take. The lease lasts a little longer. |
 | `renewal.pushgateway_url` | `CM_RENEWAL_PUSHGATEWAY_URL` | `""` | Prometheus Pushgateway address. Empty disables the push. |
 | `renewal.pushgateway_instance` | `CM_RENEWAL_PUSHGATEWAY_INSTANCE` | `default` |  |
 
@@ -202,6 +204,7 @@ you add `_FILE` to the name, which suits mounted secrets.
 | `api.metrics_port` | `CM_API_METRICS_PORT` | `9090` |  |
 | `api.max_body_bytes` | `CM_API_MAX_BODY_BYTES` | `65536` |  |
 | `api.background_requests` | `CM_API_BACKGROUND_REQUESTS` | `16` | Requests worked on in the background at the same time. The rest wait for the next question about them, so a slow authority cannot occupy every thread. |
+| `api.direct_requests` | `CM_API_DIRECT_REQUESTS` | `10` | Callers that may wait for an authority at the same time, for example for a list. The rest is told to come back later. |
 | `api.shutdown_seconds` | `CM_API_SHUTDOWN_SECONDS` | `25` | Time for open requests to finish after a stop signal. |
 | `api.docs_enabled` | `CM_API_DOCS_ENABLED` | `false` | Expose the interactive OpenAPI pages. |
 | `api.readiness_interval_seconds` | `CM_API_READINESS_INTERVAL_SECONDS` | `30.0` |  |

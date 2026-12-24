@@ -91,8 +91,12 @@ def make_acm(call: AwsCall) -> Provider:
             RevocationReason=ACM_REASONS[reason],
         )
 
+    def check() -> None:
+        call("list_certificates", MaxItems=1)
+
     return Provider(
         name="acm",
+        check=check,
         list_certificates=list_certificates,
         describe=describe,
         download=download,
@@ -237,8 +241,12 @@ def make_acm_pca(call: AwsCall, settings: AcmPcaSection) -> Provider:
             RevocationReason=ACM_REASONS[reason],
         )
 
+    def check() -> None:
+        authority()  # the role may issue without being allowed to look at the authority
+
     return Provider(
         name="acm-pca",
+        check=check,
         describe=describe,
         submit=submit,
         poll=poll,

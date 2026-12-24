@@ -63,9 +63,16 @@ def make_vault_pki(send: Send, settings: VaultPkiSection) -> Provider:
             else {},
         )
 
-    def submit(csr_pem: str, request: IssueRequest) -> Submission:
+    def require_role() -> None:
         if not settings.role:
             raise ConfigurationError("vault_pki.role (CM_VAULT_PKI_ROLE) is not set")
+
+    def check() -> None:
+        require_role()
+        send("GET", "/v1/auth/token/lookup-self")
+
+    def submit(csr_pem: str, request: IssueRequest) -> Submission:
+        require_role()
         response = send(
             "POST",
             f"/v1/{mount}/sign/{quote(settings.role, safe='')}",
@@ -113,5 +120,6 @@ def make_vault_pki(send: Send, settings: VaultPkiSection) -> Provider:
         poll=poll,
         download=download,
         revoke=revoke,
+        check=check,
         repeatable=True,
     )

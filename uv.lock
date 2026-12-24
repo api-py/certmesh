@@ -5,9 +5,12 @@ resolution-markers = [
     "python_full_version >= '3.15' and platform_python_implementation != 'PyPy'",
     "python_full_version == '3.14.*' and platform_python_implementation != 'PyPy'",
     "python_full_version < '3.14' and platform_python_implementation != 'PyPy'",
-    "python_full_version >= '3.15' and platform_python_implementation == 'PyPy'",
-    "python_full_version == '3.14.*' and platform_python_implementation == 'PyPy'",
-    "python_full_version < '3.14' and platform_python_implementation == 'PyPy'",
+    "python_full_version >= '3.15' and platform_python_implementation == 'PyPy' and sys_platform == 'win32'",
+    "python_full_version >= '3.15' and platform_python_implementation == 'PyPy' and sys_platform != 'win32'",
+    "python_full_version == '3.14.*' and platform_python_implementation == 'PyPy' and sys_platform == 'win32'",
+    "python_full_version == '3.14.*' and platform_python_implementation == 'PyPy' and sys_platform != 'win32'",
+    "python_full_version < '3.14' and platform_python_implementation == 'PyPy' and sys_platform == 'win32'",
+    "python_full_version < '3.14' and platform_python_implementation == 'PyPy' and sys_platform != 'win32'",
 ]
 
 [[package]]
@@ -162,6 +165,7 @@ dependencies = [
     { name = "pydantic" },
     { name = "pyyaml" },
     { name = "requests" },
+    { name = "urllib3" },
 ]
 
 [package.optional-dependencies]
@@ -199,34 +203,35 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "boto3", specifier = ">=1.43" },
+    { name = "boto3", specifier = ">=1.45" },
     { name = "certmesh", extras = ["api", "mcp"], marker = "extra == 'all'" },
-    { name = "click", specifier = ">=8.3" },
-    { name = "cryptography", specifier = ">=46" },
-    { name = "fastapi", marker = "extra == 'api'", specifier = ">=0.140" },
-    { name = "mcp", marker = "extra == 'mcp'", specifier = ">=2.0,<3" },
-    { name = "prometheus-client", marker = "extra == 'api'", specifier = ">=0.24" },
-    { name = "pydantic", specifier = ">=2.12" },
-    { name = "pyjwt", extras = ["crypto"], marker = "extra == 'api'", specifier = ">=2.11" },
-    { name = "pyyaml", specifier = ">=6.0.3" },
-    { name = "requests", specifier = ">=2.32.5" },
-    { name = "uvicorn", marker = "extra == 'api'", specifier = ">=0.45" },
+    { name = "click", specifier = ">=8.5" },
+    { name = "cryptography", specifier = ">=51.0" },
+    { name = "fastapi", marker = "extra == 'api'", specifier = ">=0.168" },
+    { name = "mcp", marker = "extra == 'mcp'", specifier = ">=2.4,<3" },
+    { name = "prometheus-client", marker = "extra == 'api'", specifier = ">=0.27" },
+    { name = "pydantic", specifier = ">=2.14" },
+    { name = "pyjwt", extras = ["crypto"], marker = "extra == 'api'", specifier = ">=2.15" },
+    { name = "pyyaml", specifier = ">=6.0.5" },
+    { name = "requests", specifier = ">=2.34" },
+    { name = "urllib3", specifier = ">=2.8" },
+    { name = "uvicorn", marker = "extra == 'api'", specifier = ">=0.58" },
 ]
 provides-extras = ["api", "mcp", "all"]
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "httpx", specifier = ">=0.28" },
-    { name = "hypothesis", specifier = ">=6.150" },
-    { name = "moto", extras = ["acm", "route53", "secretsmanager"], specifier = ">=5.1" },
-    { name = "mypy", specifier = ">=1.19" },
-    { name = "pytest", specifier = ">=9.0" },
-    { name = "pytest-cov", specifier = ">=7.0" },
-    { name = "pytest-xdist", specifier = ">=3.9.0" },
-    { name = "responses", specifier = ">=0.25.8" },
-    { name = "ruff", specifier = ">=0.14" },
-    { name = "types-pyyaml", specifier = ">=6.0.12" },
-    { name = "types-requests", specifier = ">=2.32.4" },
+    { name = "httpx", specifier = ">=0.29" },
+    { name = "hypothesis", specifier = ">=6.177" },
+    { name = "moto", extras = ["acm", "route53", "secretsmanager"], specifier = ">=5.2" },
+    { name = "mypy", specifier = ">=2.5" },
+    { name = "pytest", specifier = ">=9.2" },
+    { name = "pytest-cov", specifier = ">=7.1" },
+    { name = "pytest-xdist", specifier = ">=3.9" },
+    { name = "responses", specifier = ">=0.26" },
+    { name = "ruff", specifier = ">=0.17" },
+    { name = "types-pyyaml", specifier = ">=6.0.12.20261223" },
+    { name = "types-requests", specifier = ">=2.33.0.20261030" },
 ]
 
 [[package]]

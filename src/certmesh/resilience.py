@@ -172,8 +172,22 @@ def execute[T](
     :class:`OutcomeUnknownError` and has to look the request up.
     """
     end = upstream.runtime.monotonic() + upstream.limits.operation_deadline_seconds
-    with time_limit(end):
-        return _with_retries(upstream, operation, idempotent, description)
+    unclear = False
+
+    def observed() -> T:
+        nonlocal unclear
+        try:
+            return operation()
+        except TransientError as exc:
+            unclear = unclear or not exc.not_processed
+            raise
+
+    try:
+        with time_limit(end):
+            return _with_retries(upstream, observed, idempotent, description)
+    except CertmeshError as exc:
+        exc.unclear = exc.unclear or unclear
+        raise
 
 
 def _with_retries[T](
