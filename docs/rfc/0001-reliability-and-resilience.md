@@ -66,7 +66,7 @@ worked.
 | Complete or absent | A failed write never damages the previous version |
 | Fail early | Configuration is validated before the first side effect |
 | Exit codes are a contract | Automation can tell a repeatable failure from a final one |
-| Runs converge | Running a command twice does not create a second certificate |
+| Runs converge | `renew` can run at any time, and an interrupted command continues instead of ordering again. A finished `issue` that is repeated orders a new certificate on purpose |
 | Closed by default | No API request reaches a provider without a valid token |
 | Claims are tested | References are generated, and promises in the README name their test |
 
@@ -89,8 +89,11 @@ implementation of it.
    found, rejected, transient. Only transient failures are repeated. A request that creates something is
    repeated only when it certainly was not processed: no connection was made, or the server answered 429.
 2. **Backoff** grows with full jitter and honours `Retry-After`.
-3. **Deadline.** Retries and pauses stop when the time for the operation is used up.
-4. **Breaker.** One for each upstream, created when the application starts. Rejections do not count.
+3. **Deadline.** Retries, pauses and the reading of an answer stop when the time for the operation is
+   used up. A submission has one limit for everything it needs, a login and a queue included, and
+   nobody else touches the request before that limit has passed.
+4. **Breaker.** One for each upstream, created when the application starts. Rejections do not count,
+   and neither does an error that concerns a single certificate, such as the error state of Venafi.
 5. **Bulkhead.** A limit for parallel requests keeps one slow upstream from taking every worker.
 
 Venafi Trust Protection Platform regularly needs up to a minute for an answer. It therefore has its own
@@ -106,7 +109,9 @@ only on the expected version. Two processes can therefore never work on the same
 
 An interrupted `pending` record is ambiguous: the order may have arrived. The next run waits until the
 first attempt must have ended, then looks the order up. It orders only when the authority does not know
-the request. Where an authority has no lookup and repeating is not harmless, certmesh stops and says so.
+the request. An order that no longer exists at the authority is given up and replaced. ACM Private CA
+recognises a repeated request for a few minutes only, so a crash can cost a second certificate there,
+for the same key. Where an authority has no lookup and repeating is not harmless, certmesh stops and says so.
 
 ### 4.4 Storage
 

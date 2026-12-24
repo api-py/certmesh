@@ -54,6 +54,9 @@ Each promise is held by the named test. The build fails when a test in this tabl
 | Certificate and key change together, or not at all | `test_a_failed_write_keeps_the_previous_version` |
 | Two renewal runs never overlap | `test_runs_never_overlap` |
 | One failing certificate does not stop the others | `test_one_failure_does_not_stop_the_others` |
+| Orders that wait for an approval do not delay the others | `test_slow_orders_do_not_starve_the_others` |
+| An order that vanished at the authority is replaced | `test_a_lost_order_is_replaced` |
+| One broken Venafi object is not taken for an outage | `test_a_certificate_in_an_error_state_is_no_outage` |
 | A typing mistake never switches TLS verification off | `test_tls_verification_never_fails_open` |
 | No API route answers without a valid token | `test_every_route_refuses_strangers` |
 | A stopped container releases its lease and exits | `test_termination_unwinds_and_releases_the_lease` |
@@ -67,7 +70,7 @@ Trust Protection Platform can take a minute to answer. certmesh expects that by 
 | Pattern | What it does | Venafi default | Other upstreams |
 | --- | --- | --- | --- |
 | Patient timeout | Waits for one answer | 120 seconds | 30 seconds |
-| Total deadline | Bounds an operation with all its retries | 600 seconds | 120 seconds |
+| Total deadline | Bounds an operation with its login, retries and answer | 600 seconds | 120 seconds |
 | Retry by cause | Repeats reads. Repeats an order only when it certainly did not arrive | 4 attempts | 4 attempts |
 | Backoff | Grows with full jitter and honours `Retry-After` | 1 to 30 seconds | same |
 | Circuit breaker | Stops asking an upstream that is down | after 5 failures, for 60 seconds | same |
@@ -87,8 +90,9 @@ hold a connection open while an authority thinks.
 
 ## Renewal
 
-`certmesh renew` finishes open requests first. Then it renews every managed certificate of which less
-than a third of its lifetime remains. Run it as often as you like: it does nothing when nothing is due.
+`certmesh renew` looks at open requests first. Then it renews every managed certificate of which less
+than a third of its lifetime remains. It starts everything before it waits, so a slow order holds up
+no other. Run it as often as you like: it does nothing when nothing is due.
 
 ```console
 certmesh renew --dry-run     # exit code 8 when there is work
