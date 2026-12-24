@@ -33,6 +33,16 @@ A rewrite for unattended work. [docs/migration.md](docs/migration.md) explains h
 * Rewritten key files kept permissions that were too open.
 * A mistyped value could switch TLS verification off.
 
+The review before the release also found and fixed these:
+
+* A refusal after an unclear attempt deleted the private key of an order that may exist.
+* Many open requests, or a listing without an end, could keep due certificates from being renewed.
+* A certificate that nobody renewed counted as a success until it had expired.
+* A single `404`, for example from a proxy, gave up an accepted request.
+* An authority that hangs could take every thread of the API, the readiness probe included.
+* The API answered `401` while the identity provider was down. It now answers `503`.
+* `config check` accepted settings that cannot issue. It now logs in to each provider.
+
 ### Removed
 
 * The web UI and its settings.

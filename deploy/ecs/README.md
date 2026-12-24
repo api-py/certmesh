@@ -26,7 +26,7 @@ ECS can stop a Fargate task at any time. Nothing of value lives in it:
 * On `SIGTERM` the process unwinds, releases its lease and exits with code 143.
   If it is killed instead, the lease expires by itself.
 * Two runs at the same time are harmless. The second one finds the lease taken
-  and exits with code 1.
+  and exits with code 6, "try again later".
 
-Exit code 7 means that some certificates failed and the rest were renewed. Alarm
+Exit code 7 means that some certificates have a problem and the rest are fine. Alarm
 on that code, or on `certmesh_renewal_success` when you use a Pushgateway.

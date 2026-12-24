@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -74,9 +75,9 @@ def run(tmp_path, clock, fake, monkeypatch, capsys):
     [
         (RejectedError("x"), 1),
         (ValidationError("x"), 1),
-        (ConflictError("x"), 1),
+        (ConflictError("x"), 6),
         (DeliveryError("x"), 1),
-        (OutcomeUnknownError("x"), 1),
+        (OutcomeUnknownError("x"), 6),
         (InputError("x"), 2),
         (ConfigurationError("x"), 3),
         (AuthenticationError("x"), 4),
@@ -267,3 +268,127 @@ with lease(filesystem_store(Path(sys.argv[1])), system_runtime().now, 600):
     assert time.monotonic() - started < 5
     record = json.loads((tmp_path / "lease" / "renew.json").read_text())
     assert record["holder"] == ""
+
+
+def test_check_finds_settings_that_cannot_issue(run):
+    def incomplete():
+        raise ConfigurationError("no product")
+
+    run.parts["check"] = incomplete
+    status, out, _ = run("config", "check")
+    assert (status, "failed  provider digicert: no product" in out) == (3, True)
+
+
+def test_a_failed_discovery_fails_the_dry_run(run):
+    def down(_query):
+        raise TransientError("down")
+
+    run.options["CM_RENEWAL_SCOPE"] = "discovered"
+    run.parts["list_certificates"] = down
+    assert run("renew", "--dry-run")[0] == 7
+
+
+def test_a_configuration_in_another_encoding(run, tmp_path):
+    path = tmp_path / "latin.yaml"
+    path.write_bytes("logging: {level: \xe9}".encode("latin-1"))
+    status, _, err = run("--config", str(path), "config", "show")
+    assert (status, "UTF-8" in err) == (3, True)
+
+
+SERVER = """
+import sys, threading
+from certmesh import cli
+from certmesh.api import server
+from fastapi import FastAPI
+def api(*_args):
+    app = FastAPI()
+    @app.get("/")
+    def hang():
+        print("busy", flush=True)
+        threading.Event().wait(60)
+    return app
+server.create_api = api
+cli.main(["serve"])
+"""
+
+
+def free_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+def test_the_server_stops_although_an_authority_hangs(tmp_path):
+    ports = free_port(), free_port()
+    environ = {
+        **os.environ,
+        "CM_API_PORT": str(ports[0]),
+        "CM_API_METRICS_PORT": str(ports[1]),
+        "CM_API_SHUTDOWN_SECONDS": "1",
+        "CM_STATE_FILESYSTEM_PATH": str(tmp_path),
+    }
+    with subprocess.Popen(
+        [sys.executable, "-c", SERVER], env=environ, stdout=subprocess.PIPE, text=True
+    ) as process:
+        try:
+            for _ in range(200):
+                try:
+                    caller = socket.create_connection(("127.0.0.1", ports[0]))
+                    break
+                except OSError:
+                    time.sleep(0.05)
+            with caller:
+                caller.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+                assert process.stdout.readline() == "busy\n"
+                process.terminate()
+                assert process.wait(10) == 143
+        finally:
+            process.kill()
+
+
+def test_a_busy_metrics_port_is_a_configuration_error(tmp_path):
+    with socket.create_server(("127.0.0.1", 0)) as taken:
+        environ = {
+            **os.environ,
+            "CM_API_METRICS_PORT": str(taken.getsockname()[1]),
+            "CM_API_AUTH_ENABLED": "false",
+            "CM_STATE_FILESYSTEM_PATH": str(tmp_path),
+        }
+        done = subprocess.run(
+            [sys.executable, "-m", "certmesh", "serve"],
+            env=environ,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+    assert (done.returncode, "cannot serve metrics" in done.stderr) == (3, True)
+
+
+def test_the_mcp_server_stops_while_its_client_is_silent(tmp_path):
+    environ = {**os.environ, "CM_STATE_FILESYSTEM_PATH": str(tmp_path)}
+    hello = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "t", "version": "1"},
+        },
+    }
+    with subprocess.Popen(
+        [sys.executable, "-m", "certmesh", "mcp"],
+        env=environ,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    ) as process:
+        try:
+            process.stdin.write(json.dumps(hello) + "\n")
+            process.stdin.flush()
+            assert "result" in process.stdout.readline()
+            process.terminate()
+            assert process.wait(10) == 143
+        finally:
+            process.kill()

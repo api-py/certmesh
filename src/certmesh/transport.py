@@ -23,6 +23,7 @@ from certmesh import __version__
 from certmesh.config import HttpSection
 from certmesh.errors import (
     AuthenticationError,
+    CertmeshError,
     ConfigurationError,
     NotFoundError,
     NotSentError,
@@ -172,7 +173,7 @@ def make_send(
                 raise _from_exception(description, exc) from exc
             except OSError as exc:  # requests reports a missing CA bundle this way
                 raise ConfigurationError(f"{description}: {exc}") from exc
-            _read_body(description, response, upstream.runtime)
+            _read_body(description, response, upstream.runtime, timeouts.max_answer_bytes)
             if accept and accept(response):
                 return response
             _raise_for_status(description, response, upstream.runtime.now())
@@ -192,7 +193,11 @@ def make_send(
         except AuthenticationError as exc:
             if exc.code != str(refresh_on) or not auth.invalidate():
                 raise
-            return run()
+            try:
+                return run()
+            except CertmeshError as later:
+                later.unclear = later.unclear or exc.unclear
+                raise
 
     return send
 
@@ -208,16 +213,22 @@ def json_object(response: requests.Response) -> dict[str, Any]:
     return body
 
 
-def _read_body(description: str, response: requests.Response, runtime: Runtime) -> None:
+def _read_body(
+    description: str, response: requests.Response, runtime: Runtime, max_bytes: int
+) -> None:
     """Read the answer piece by piece.
 
     The timeout of ``requests`` covers each piece only, so an upstream that sends
     a byte now and then could hold a request for ever.
     """
     pieces: list[bytes] = []
+    size = 0
     try:
         while piece := response.raw.read1(PIECE_BYTES, decode_content=True):
             pieces.append(piece)
+            size += len(piece)
+            if size > max_bytes:
+                raise TransientError(f"{description}: the answer is larger than {max_bytes} bytes")
             if time_left(runtime) <= 0:
                 raise TransientError(f"{description}: the answer took too long")
     except HTTPError as exc:

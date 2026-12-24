@@ -91,13 +91,15 @@ def open_app(
                 known[name] = make_upstream(name, _limits(config, name), clock)
             return known[name]
 
+    region = config.aws.region or env.get("AWS_REGION", "")
+
     def aws(service: str) -> AwsCall:
-        return make_aws_call(service, config.aws.region, config.http, upstream(f"aws-{service}"))
+        return make_aws_call(service, region, config.http, upstream(f"aws-{service}"))
 
     aws_call = _memoise(lock, aws)
     vault = _once(
         lock,
-        lambda: make_vault_send(config.vault, config.http, secret, upstream, config.aws.region),
+        lambda: make_vault_send(config.vault, config.http, secret, upstream, region),
     )
 
     def store() -> Store:
@@ -188,7 +190,7 @@ def enabled_providers(settings: Settings) -> tuple[ProviderName, ...]:
 
 
 def _limits(config: Settings, name: str) -> Any:
-    if name != "venafi":
+    if name not in {"venafi", "venafi-login"}:
         return config.resilience
     seconds = config.venafi.operation_deadline_seconds
     return config.resilience.model_copy(update={"operation_deadline_seconds": seconds})

@@ -6,6 +6,11 @@
 {{- end -}}
 {{- end -}}
 
+{{/* Kubernetes allows 52 characters, because it appends a time stamp to each job. */}}
+{{- define "certmesh.renewName" -}}
+{{- include "certmesh.fullname" . | trunc 46 | trimSuffix "-" }}-renew
+{{- end -}}
+
 {{- define "certmesh.selector" -}}
 app.kubernetes.io/name: {{ .Chart.Name }}
 app.kubernetes.io/instance: {{ .Release.Name }}
@@ -27,6 +32,11 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version }}
 {{- end -}}
 
 {{- define "certmesh.config" -}}
+{{- $state := dig "state" "backend" "filesystem" .Values.config -}}
+{{- $destinations := dig "output" "destinations" (list "filesystem") .Values.config -}}
+{{- if and (or (eq $state "filesystem") (has "filesystem" $destinations)) (not .Values.volumeMounts) -}}
+{{- fail "files need a volume: set volumes and volumeMounts for /data, or keep state and certificates in vault or secrets_manager" -}}
+{{- end -}}
 {{- toYaml .Values.config -}}
 {{- end -}}
 
@@ -106,6 +116,11 @@ spec:
           containerPort: {{ .apiPort }}
         - name: metrics
           containerPort: {{ .metricsPort }}
+      # Gives the load balancer time to notice before connections are refused.
+      lifecycle:
+        preStop:
+          sleep:
+            seconds: 5
       startupProbe:
         httpGet: {path: /healthz, port: api}
         periodSeconds: 2

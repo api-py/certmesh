@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
-import runpy
 import shutil
 import subprocess
 from pathlib import Path
@@ -14,7 +14,9 @@ import yaml
 from botocore.validate import ParamValidator
 
 from certmesh import renewal
+from certmesh.cli import Exit
 from certmesh.config import ENV_KEYS, SECRET_NAMES, load_settings
+from certmesh.errors import RejectedError
 from tests.helpers import FakeProvider, app_for
 
 ROOT = Path(__file__).parents[2]
@@ -57,9 +59,11 @@ def test_python_example(tmp_path, clock, authority, monkeypatch):
     """The program from the README issues, does nothing, then renews."""
     fake = FakeProvider(authority, now=clock.runtime().now)
     app = app_for(tmp_path, clock, provider=fake.provider())
-    example = runpy.run_path(str(ROOT / "examples/renew_in_python.py"))
-    main = example["main"]
-    monkeypatch.setitem(main.__globals__, "open_app", lambda _settings: app)
+    spec = importlib.util.spec_from_file_location("example", ROOT / "examples/renew_in_python.py")
+    example = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(example)
+    monkeypatch.setattr(example, "open_app", lambda _settings: app)
+    main = example.main
     monkeypatch.setattr("signal.signal", lambda *_args: None)
     assert main(["a.example"]) == 0
     assert main(["a.example"]) == 0
@@ -68,6 +72,17 @@ def test_python_example(tmp_path, clock, authority, monkeypatch):
     assert main(["a.example"]) == 0
     assert len(fake.submissions) == 2
     assert len(renewal.inventory(app.store())) == 1
+    assert main(["*.b.example"]) == 0
+    assert main(["*.b.example"]) == 0
+    assert len(fake.submissions) == 3
+
+    def refuse():
+        raise RejectedError("no")
+
+    fake.before_submit = refuse
+    clock.seconds += 61 * 86_400
+    assert main(["c.example"]) == 7
+    assert "c.example" not in {item.name for item in renewal.inventory(app.store())}
 
 
 # ------------------------------------------------------------------------ helm
@@ -143,6 +158,30 @@ def test_chart_configuration_is_what_certmesh_accepts(tmp_path):
 def test_chart_refuses_mistakes(tmp_path):
     assert "auth.issuer" in render(tmp_path, {"api": {"enabled": True}}, fails=True)
     assert "replica" in render(tmp_path, {"api": {"replica": 3}}, fails=True)
+
+
+def test_chart_refuses_files_without_a_volume(tmp_path):
+    files = {"config": {"output": {"destinations": ["filesystem"]}}}
+    volume = {
+        "volumes": [{"name": "data", "emptyDir": {}}],
+        "volumeMounts": [{"name": "data", "mountPath": "/data"}],
+    }
+    assert "need a volume" in render(tmp_path, files, fails=True)
+    assert render(tmp_path, files, volume)
+
+
+def test_chart_refuses_a_run_longer_than_its_job(tmp_path):
+    late = {"config": {"renewal": {"run_deadline_seconds": 3600}}}
+    assert "activeDeadlineSeconds" in render(tmp_path, late, fails=True)
+
+
+def test_chart_names_and_job_policy(tmp_path):
+    documents = render(tmp_path, {"serviceAccount": {"name": "x"}, "nodeSelector": {"a": "b"}})
+    [job] = [item for item in documents if item["kind"] == "CronJob"]
+    assert len(job["metadata"]["name"]) <= 52
+    [rule] = job["spec"]["jobTemplate"]["spec"]["podFailurePolicy"]["rules"]
+    final = set(rule["onExitCodes"]["values"])
+    assert final == {int(code) for code in Exit if code not in {0, 6, 8, 130, 143}}
 
 
 def test_versions_agree():

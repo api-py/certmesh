@@ -29,6 +29,8 @@ resilience:
 http:
   connect_timeout_seconds: 5.0
   read_timeout_seconds: 30.0
+  # A larger answer is refused before it fills the memory.
+  max_answer_bytes: 33554432
 
 issuance:
   # rsa-2048, rsa-3072, rsa-4096, ec-p256 or ec-p384.
@@ -38,6 +40,9 @@ issuance:
   # Give up waiting after this time. The request stays recorded and
   # "certmesh resume" picks it up.
   max_wait_seconds: 900.0
+  # A request that the authority does not find, or refuses after an unclear
+  # attempt, keeps its key for this long. Then it is given up and replaced.
+  doubt_seconds: 86400.0
   subject:
     organisation: ""
     organisational_unit: ""
@@ -48,7 +53,8 @@ issuance:
 renewal:
   # Renew when this fraction of the lifetime remains.
   remaining_fraction: 0.3333
-  # A fixed threshold in days. When set it replaces the fraction.
+  # A fixed threshold in days. When set it replaces the fraction. It never
+  # exceeds two thirds of the lifetime, or every run would renew again.
   before_expiry_days: null
   # managed: certificates this installation issued.
   # discovered: every certificate the provider lists.
@@ -57,7 +63,7 @@ renewal:
   max_per_run: 50
   # A failed certificate is left alone for this long.
   retry_after_seconds: 3600
-  # Total time a run may take. It is also the lifetime of the run lease.
+  # Total time a run may take. The lease lasts a little longer.
   run_deadline_seconds: 3300
   # Prometheus Pushgateway address. Empty disables the push.
   pushgateway_url: ""
@@ -183,6 +189,9 @@ api:
   # Requests worked on in the background at the same time. The rest wait for the
   # next question about them, so a slow authority cannot occupy every thread.
   background_requests: 16
+  # Callers that may wait for an authority at the same time, for example for a
+  # list. The rest is told to come back later.
+  direct_requests: 10
   # Time for open requests to finish after a stop signal.
   shutdown_seconds: 25
   # Expose the interactive OpenAPI pages.

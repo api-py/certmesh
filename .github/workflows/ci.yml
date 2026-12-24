@@ -37,7 +37,7 @@ jobs:
       - name: Audit dependencies
         run: |
           uv export --locked --all-extras --no-dev --no-emit-project --quiet --output-file requirements.txt
-          uvx pip-audit==2.9.0 --requirement requirements.txt --disable-pip
+          uvx pip-audit==2.10.1 --requirement requirements.txt --disable-pip
       - name: Build, then install the wheel without the source tree
         run: |
           uv build
@@ -46,22 +46,24 @@ jobs:
           uvx --from "certmesh[all] @ file://$(ls "$GITHUB_WORKSPACE"/dist/*.whl)" certmesh config check
 
   test:
-    name: Tests on Python ${{ matrix.python }}${{ matrix.newest && ' with the newest dependencies' || '' }}
+    name: Tests on Python ${{ matrix.python }}${{ matrix.versions && format(' with the {0} dependencies', matrix.versions) || '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         python: ["3.13", "3.14", "3.15"]
-        newest: [false]
+        versions: [""]
         include:
           - python: "3.15"
-            newest: true
+            versions: newest
+          - python: "3.13"
+            versions: oldest
     env:
       REQUIRE_INTEGRATION: "1"
       UV_PYTHON: ${{ matrix.python }}
-      VAULT_VERSION: "1.21.1"
-      VAULT_SHA256: 4088617653eba4ea341b6166130239fcbe42edc7839c7f7c6209d280948769c7
+      VAULT_VERSION: "2.2.3"
+      VAULT_SHA256: 20510e55f84c231b78d216539fa0fc8e0116ce1e67ddd6b0f6d57eb730fc3216
       PEBBLE_VERSION: v2.10.3
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -82,7 +84,9 @@ jobs:
           GOBIN="$RUNNER_TEMP/bin" go install "github.com/letsencrypt/pebble/v2/cmd/pebble@${PEBBLE_VERSION}"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - name: Install certmesh
-        run: uv sync --all-extras ${{ matrix.newest && '--upgrade' || '--locked' }}
+        run: uv sync --all-extras ${{
+          matrix.versions == 'newest' && '--upgrade' ||
+          matrix.versions == 'oldest' && '--resolution lowest-direct' || '--locked' }}
       - run: uv run --no-sync pytest -n auto --cov
 
   container:
@@ -110,6 +114,8 @@ jobs:
           kind load docker-image certmesh:test
           helm install certmesh deploy/helm/certmesh --wait --timeout 3m \
             --set image.repository=certmesh --set image.tag=test \
+            --set-json 'volumes=[{"name":"data","emptyDir":{}}]' \
+            --set-json 'volumeMounts=[{"name":"data","mountPath":"/data"}]' \
             --set api.enabled=true --set config.state.backend=filesystem \
             --set config.output.destinations='{filesystem}' \
             --set config.api.auth.issuer=https://login.example.com \
