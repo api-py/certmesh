@@ -1,5 +1,5 @@
 [build-system]
-requires = ["hatchling>=1.27", "hatch-fancy-pypi-readme>=25.1"]
+requires = ["hatchling>=1.33.0", "hatch-fancy-pypi-readme>=25.1"]
 build-backend = "hatchling.build"
 
 [project]
@@ -68,7 +68,7 @@ dependencies = [
 api = [
     "fastapi>=0.140",
     "prometheus-client>=0.24",
-    "pyjwt[crypto]>=2.11",
+    "pyjwt[crypto]>=2.15.1",
     "uvicorn>=0.45",
 ]
 mcp = ["mcp>=2.0,<3"]
@@ -88,7 +88,7 @@ Changelog = "https://github.com/api-py/certmesh/blob/main/CHANGELOG.md"
 dev = [
     "hypothesis>=6.150",
     "httpx>=0.28",
-    "moto[acm,route53,secretsmanager]>=5.1",
+    "moto[acm,route53,secretsmanager]>=5.2.7",
     "mypy>=1.19",
     "pytest>=9.0",
     "pytest-cov>=7.0",
