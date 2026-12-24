@@ -7,7 +7,6 @@ import json
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
 
 import boto3
 import requests
@@ -54,7 +53,7 @@ def make_vault_send(
     def login() -> tuple[Mapping[str, str], float]:
         if settings.auth_method == "token":
             return _headers(_required(secret, "CM_VAULT_TOKEN")), UNLIMITED_SECONDS
-        path, body = _login_request(settings, secret, region)
+        path, hidden, body = _login_request(settings, secret, region)
         try:
             response = anonymous(
                 "POST",
@@ -62,7 +61,7 @@ def make_vault_send(
                 json=body,
                 headers=namespace,
                 idempotent=True,
-                label=f"login with {settings.auth_method}",  # the path may contain a user name
+                hidden=hidden,
             )
         except RejectedError as exc:
             raise AuthenticationError(str(exc)) from exc
@@ -149,19 +148,18 @@ def kv_list(send: Send, settings: VaultSection, path: str) -> list[str]:
 
 def _login_request(
     settings: VaultSection, secret: Callable[[str], str], region: str
-) -> tuple[str, dict[str, Any]]:
+) -> tuple[str, dict[str, str], dict[str, Any]]:
+    """Path, confidential parts of the path, and body."""
     method = settings.auth_method
     mount = settings.auth_mount or {"aws_iam": "aws"}.get(method, method)
     if method == "approle":
-        return f"{mount}/login", {
-            "role_id": _required(secret, "CM_VAULT_ROLE_ID"),
-            "secret_id": _required(secret, "CM_VAULT_SECRET_ID"),
-        }
+        role_id = _required(secret, "CM_VAULT_ROLE_ID")
+        secret_id = _required(secret, "CM_VAULT_SECRET_ID")
+        return f"{mount}/login", {}, {"role_id": role_id, "secret_id": secret_id}
     if method == "ldap":
         username = _required(secret, "CM_VAULT_USERNAME")
-        return f"{mount}/login/{quote(username, safe='')}", {
-            "password": _required(secret, "CM_VAULT_PASSWORD")
-        }
+        password = _required(secret, "CM_VAULT_PASSWORD")
+        return f"{mount}/login/<username>", {"<username>": username}, {"password": password}
     if not settings.auth_role:
         raise ConfigurationError(f"vault.auth_role (CM_VAULT_AUTH_ROLE) is required for {method}")
     if method == "kubernetes":
@@ -171,8 +169,8 @@ def _login_request(
             raise ConfigurationError(
                 f"vault: cannot read {settings.kubernetes_token_path}: {exc.strerror}"
             ) from exc
-        return f"{mount}/login", {"role": settings.auth_role, "jwt": token}
-    return f"{mount}/login", _signed_identity(settings, region)
+        return f"{mount}/login", {}, {"role": settings.auth_role, "jwt": token}
+    return f"{mount}/login", {}, _signed_identity(settings, region)
 
 
 def _signed_identity(settings: VaultSection, region: str) -> dict[str, Any]:

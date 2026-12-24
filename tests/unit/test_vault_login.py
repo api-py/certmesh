@@ -62,7 +62,7 @@ def test_the_user_name_stays_out_of_logs_and_errors(connect, caplog):
     with caplog.at_level(logging.DEBUG, "certmesh"), pytest.raises(TransientError) as caught:
         kv_read(send, settings, "x")
     logged = " ".join(str(vars(record)) for record in caplog.records)
-    assert "login with ldap" in logged
+    assert "/v1/auth/ldap/login/<username>" in logged
     assert "svc-account" not in logged + str(caught.value)
 
 

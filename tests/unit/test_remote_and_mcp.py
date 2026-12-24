@@ -8,6 +8,7 @@ from dataclasses import replace
 
 import anyio
 import pytest
+import responses
 import uvicorn
 from mcp import Client
 
@@ -20,6 +21,7 @@ from certmesh.errors import (
     RejectedError,
     TransientError,
 )
+from certmesh.issuance import open_requests
 from certmesh.mcp_server import create_mcp_server
 from certmesh.models import Certificate, CertificateQuery, IssueRequest
 from certmesh.renewal import inventory, issue
@@ -101,6 +103,17 @@ def test_remote_refusals_arrive(remote, fake, parts):
 
 
 # ------------------------------------------------------------- port forwarding
+
+
+@responses.activate
+def test_a_conflict_at_the_server_keeps_the_key(tmp_path, clock):
+    """The first copy of the request may still be on its way to the authority."""
+    app = app_for(tmp_path, clock, {"CM_REMOTE_URL": "https://certmesh.example"})
+    responses.post("https://certmesh.example/v1/requests", status=502)
+    responses.post("https://certmesh.example/v1/requests", status=409, json={"title": "busy"})
+    with pytest.raises(TransientError, match="being recorded"):
+        issue(app, "digicert", IssueRequest("a.example"))
+    assert len(open_requests(app.store())) == 1
 
 
 @pytest.mark.parametrize(

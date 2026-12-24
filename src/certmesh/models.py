@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -52,6 +53,7 @@ class IssueRequest:
     sans: tuple[str, ...] = ()
     name: str = ""
     renewal_of: str = ""
+    requested_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,8 +92,9 @@ class Provider:
 
     ``submit`` is called at most once per request. ``find`` looks up a request
     whose outcome is unclear by its CSR. ``repeatable`` marks authorities where
-    a second identical request costs nothing. ``settle_seconds`` is how long a
-    submission may still be under way before its outcome can be looked up.
+    a second identical request costs nothing. ``submit_seconds`` bounds a
+    submission with everything it needs, such as a login. After the longer
+    ``settle_seconds`` it is certainly over and its outcome can be looked up.
     """
 
     name: str
@@ -103,4 +106,5 @@ class Provider:
     download: Callable[[str], str] | None = None
     revoke: Callable[[str, RevocationReason, str], None] | None = None
     repeatable: bool = False
+    submit_seconds: float = math.inf
     settle_seconds: float = 0.0

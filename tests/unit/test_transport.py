@@ -1,21 +1,28 @@
 from __future__ import annotations
 
+import gzip
 import logging
+import socket
+import ssl
+import threading
+import time
+from contextlib import suppress
 
 import pytest
 import requests
 import responses
-from urllib3.exceptions import ConnectTimeoutError, MaxRetryError, NewConnectionError
+from urllib3.exceptions import ConnectTimeoutError, MaxRetryError, NewConnectionError, SSLError
 
 from certmesh.errors import (
     AuthenticationError,
     ConfigurationError,
     NotFoundError,
+    NotSentError,
     OutcomeUnknownError,
     RejectedError,
     TransientError,
 )
-from certmesh.resilience import make_upstream
+from certmesh.resilience import make_upstream, system_runtime, time_limit
 from certmesh.transport import (
     cached_credentials,
     json_object,
@@ -179,9 +186,93 @@ def test_secrets_in_answers_are_not_repeated(make, caplog: pytest.LogCaptureFixt
 
 @responses.activate
 def test_tls_failures_point_to_the_ca_bundle(make):
-    responses.get(f"{URL}/x", body=requests.exceptions.SSLError("bad"))
+    refused = MaxRetryError(None, "/x", SSLError(ssl.SSLCertVerificationError("self signed")))
+    responses.get(f"{URL}/x", body=requests.exceptions.SSLError(refused))
     with pytest.raises(ConfigurationError, match="CA bundle"):
         make()("GET", "/x")
+
+
+@responses.activate
+def test_a_broken_tls_stream_leaves_the_outcome_open(make):
+    """The order may have arrived, so nobody may conclude that it was refused."""
+    broken = MaxRetryError(None, "/x", SSLError(ssl.SSLError("bad record mac")))
+    responses.post(f"{URL}/x", body=requests.exceptions.SSLError(broken))
+    with pytest.raises(OutcomeUnknownError):
+        make()("POST", "/x")
+    assert len(responses.calls) == 1
+
+
+@responses.activate
+def test_a_missing_ca_bundle_is_a_configuration_error(make):
+    responses.get(f"{URL}/x", body=OSError("no such bundle"))
+    with pytest.raises(ConfigurationError, match="no such bundle"):
+        make()("GET", "/x")
+
+
+@responses.activate
+def test_an_order_is_not_sent_when_its_answer_could_not_be_awaited(make, clock: Clock):
+    with time_limit(clock.seconds + 5), pytest.raises(NotSentError):
+        make()("POST", "/x")
+    assert not responses.calls
+
+
+def serve(pieces: list[bytes], pause: float) -> tuple[socket.socket, str]:
+    """Answer one request with these pieces."""
+    server = socket.create_server(("127.0.0.1", 0))
+
+    def answer() -> None:
+        connection, _ = server.accept()
+        with connection, suppress(OSError):
+            connection.recv(65_536)
+            for piece in pieces:
+                connection.sendall(piece)
+                time.sleep(pause)
+
+    threading.Thread(target=answer, daemon=True).start()
+    return server, f"http://127.0.0.1:{server.getsockname()[1]}"
+
+
+def real_send(tmp_path, address: str, deadline: float):
+    settings = settings_for(tmp_path)
+    limits = settings.resilience.model_copy(
+        update={"operation_deadline_seconds": deadline, "max_attempts": 1}
+    )
+    session = requests.Session()
+    session.trust_env = False
+    return make_send(
+        session, make_upstream("ca", limits, system_runtime()), address, settings.http
+    )
+
+
+def test_a_trickling_answer_is_cut_off(tmp_path):
+    head = b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n"
+    server, address = serve([head, *[b"x"] * 1000], 0.02)
+    with server:
+        began = time.monotonic()
+        with pytest.raises(TransientError, match="too long|ReadTimeout|broke off"):
+            real_send(tmp_path, address, 0.4)("GET", "/")
+        assert time.monotonic() - began < 5
+
+
+@pytest.mark.parametrize(
+    ("head", "body"),
+    [
+        (b"Content-Length: 11", [b"hello ", b"world"]),
+        (b"Transfer-Encoding: chunked", [b"6\r\nhello \r\n", b"5\r\nworld\r\n0\r\n\r\n"]),
+        (b"Connection: close", [b"hello ", b"world"]),
+        (b"Content-Encoding: gzip\r\nConnection: close", [gzip.compress(b"hello world")]),
+    ],
+)
+def test_answers_arrive_whole(tmp_path, head: bytes, body: list[bytes]):
+    server, address = serve([b"HTTP/1.1 200 OK\r\n" + head + b"\r\n\r\n", *body], 0.01)
+    with server:
+        assert real_send(tmp_path, address, 10)("GET", "/").text == "hello world"
+
+
+def test_a_shortened_answer_is_noticed(tmp_path):
+    server, address = serve([b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\nhello"], 0)
+    with server, pytest.raises(OutcomeUnknownError, match="broke off"):
+        real_send(tmp_path, address, 10)("POST", "/")
 
 
 def test_credentials_never_leave_the_upstream(make):

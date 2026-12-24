@@ -8,10 +8,13 @@ upstream.
 from __future__ import annotations
 
 import logging
+import math
 import random
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from itertools import count
@@ -21,6 +24,7 @@ from certmesh.config import ResilienceSection
 from certmesh.errors import (
     CertmeshError,
     CircuitOpenError,
+    NotSentError,
     OutcomeUnknownError,
     TransientError,
 )
@@ -60,6 +64,27 @@ class Upstream:
     breaker: Breaker
     slots: threading.BoundedSemaphore
     runtime: Runtime
+
+
+_ends_at: ContextVar[float] = ContextVar("certmesh_ends_at", default=math.inf)
+
+
+@contextmanager
+def time_limit(end: float) -> Iterator[None]:
+    """Everything inside stops at ``end`` on the monotonic clock: logins, queues and retries.
+
+    An earlier limit that is already in force stays in force.
+    """
+    token = _ends_at.set(min(end, _ends_at.get()))
+    try:
+        yield
+    finally:
+        _ends_at.reset(token)
+
+
+def time_left(runtime: Runtime) -> float:
+    """Seconds until the current limit. Infinite when there is none."""
+    return _ends_at.get() - runtime.monotonic()
 
 
 def system_runtime() -> Runtime:
@@ -146,18 +171,28 @@ def execute[T](
     certainly did not process it. If that is unclear the caller gets an
     :class:`OutcomeUnknownError` and has to look the request up.
     """
+    end = upstream.runtime.monotonic() + upstream.limits.operation_deadline_seconds
+    with time_limit(end):
+        return _with_retries(upstream, operation, idempotent, description)
+
+
+def _with_retries[T](
+    upstream: Upstream, operation: Callable[[], T], idempotent: bool, description: str
+) -> T:
     limits, runtime, breaker = upstream.limits, upstream.runtime, upstream.breaker
-    deadline = runtime.monotonic() + limits.operation_deadline_seconds
     for attempt in count(1):
         breaker.check()
         try:
             result = _in_slot(upstream, operation)
+        except NotSentError:
+            breaker.abandoned()  # says nothing about the upstream
+            raise
         except TransientError as exc:
             breaker.failed()
             if not idempotent and not exc.not_processed:
                 raise OutcomeUnknownError(f"{description}: the outcome is unknown, {exc}") from exc
             delay = _backoff(attempt, limits, runtime, exc.retry_after)
-            if attempt >= limits.max_attempts or runtime.monotonic() + delay > deadline:
+            if attempt >= limits.max_attempts or delay >= time_left(runtime):
                 raise
             logger.warning(
                 "retrying",
@@ -184,9 +219,11 @@ def execute[T](
 
 def _in_slot[T](upstream: Upstream, operation: Callable[[], T]) -> T:
     """Run ``operation`` while holding one of the upstream's slots."""
-    if not upstream.slots.acquire(timeout=upstream.limits.operation_deadline_seconds):
-        raise TransientError(f"{upstream.name}: too many requests are waiting", not_processed=True)
+    if not upstream.slots.acquire(timeout=max(time_left(upstream.runtime), 0.0)):
+        raise NotSentError(f"{upstream.name}: too many requests are waiting")
     try:
+        if time_left(upstream.runtime) <= 0:
+            raise NotSentError(f"{upstream.name}: no time is left for this operation")
         return operation()
     finally:
         upstream.slots.release()

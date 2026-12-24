@@ -4,14 +4,18 @@ from __future__ import annotations
 
 import base64
 import binascii
+import logging
 import re
 from collections.abc import Callable, Iterator, Mapping
 from typing import Any
+
+import requests
 
 from certmesh.config import VenafiSection
 from certmesh.crypto import bundle_for_csr, certificate_text
 from certmesh.errors import (
     AuthenticationError,
+    CertmeshError,
     ConfigurationError,
     InputError,
     NotFoundError,
@@ -30,6 +34,8 @@ from certmesh.models import (
 )
 from certmesh.providers.parsing import matches, moment, names, section
 from certmesh.transport import Send, json_object
+
+logger = logging.getLogger(__name__)
 
 PAGE_SIZE = 100
 GUID = re.compile(r"\{?[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\}?")
@@ -72,7 +78,9 @@ def venafi_login(
     return login
 
 
-def make_venafi(send: Send, settings: VenafiSection, settle_seconds: float) -> Provider:
+def make_venafi(
+    send: Send, settings: VenafiSection, submit_seconds: float, settle_seconds: float
+) -> Provider:
     """Create the Venafi provider. Its reference is the distinguished name."""
 
     def list_certificates(query: CertificateQuery) -> Iterator[Certificate]:
@@ -130,21 +138,42 @@ def make_venafi(send: Send, settings: VenafiSection, settle_seconds: float) -> P
         return Submission(reference, "pending", str(answer.get("Guid") or ""))
 
     def poll(reference: str, csr_pem: str) -> Submission:
-        if settings.approve_tickets:
-            approve(reference)
-        response = send(
-            "POST",
-            "/vedsdk/certificates/retrieve",
-            json={"CertificateDN": reference, "Format": "Base64", "IncludeChain": True},
-            idempotent=True,
-        )
+        try:
+            response = send(
+                "POST",
+                "/vedsdk/certificates/retrieve",
+                json={"CertificateDN": reference, "Format": "Base64", "IncludeChain": True},
+                idempotent=True,
+                accept=_in_error_state,
+            )
+        except RejectedError as exc:
+            if "does not exist" not in str(exc):
+                raise
+            raise NotFoundError(str(exc)) from exc  # Venafi answers 400, not 404
         body = json_object(response)
+        if response.status_code >= 500:
+            reset(reference)
+            return Submission(reference, "rejected", message=str(body.get("Status", "")))
         text = _decode(str(body.get("CertificateData") or ""))
         if response.status_code == 202 or not text:
+            if settings.approve_tickets:
+                approve(reference)
             return Submission(reference, "pending", message=str(body.get("Status", "")))
         if not _belongs(text, csr_pem):
             return Submission(reference, "pending", message="the previous certificate is current")
         return Submission(reference, "issued", pem=text)
+
+    def reset(reference: str) -> None:
+        """Clear the error state, because the object refuses new requests until then."""
+        try:
+            send(
+                "POST",
+                "/vedsdk/certificates/reset",
+                json={"CertificateDN": reference, "Restart": False},
+                idempotent=True,
+            )
+        except CertmeshError as exc:
+            logger.warning("error state not cleared", extra={"reason": str(exc)})
 
     def approve(reference: str) -> None:
         answer = json_object(
@@ -174,7 +203,7 @@ def make_venafi(send: Send, settings: VenafiSection, settle_seconds: float) -> P
         except (NotFoundError, RejectedError):
             return None
         superseded = state.message == "the previous certificate is current"
-        return None if superseded else reference
+        return None if superseded or state.state == "rejected" else reference
 
     def download(certificate_id: str) -> str:
         body = json_object(
@@ -224,6 +253,7 @@ def make_venafi(send: Send, settings: VenafiSection, settle_seconds: float) -> P
         find=find,
         download=download,
         revoke=revoke,
+        submit_seconds=submit_seconds,
         settle_seconds=settle_seconds,
     )
 
@@ -243,6 +273,19 @@ def _certificate(entry: dict[str, Any], details: dict[str, Any]) -> Certificate:
         not_after=moment(details.get("ValidTo")),
         attributes={"dn": dn},
     )
+
+
+def _in_error_state(response: requests.Response) -> bool:
+    """Venafi reports a certificate it cannot process as HTTP 500 with the stage it is in.
+
+    That is an answer about one certificate and not an outage of the platform.
+    """
+    if response.status_code != 500:
+        return False
+    try:
+        return "Stage" in json_object(response)
+    except TransientError:
+        return False
 
 
 def _policy(settings: VenafiSection) -> str:

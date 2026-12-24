@@ -77,6 +77,13 @@ class TransientError(CertmeshError):
         self.retry_after = retry_after
 
 
+class NotSentError(TransientError):
+    """certmesh was too busy or too late to send the request. The upstream is not to blame."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, not_processed=True)
+
+
 class CircuitOpenError(TransientError):
     """The circuit breaker is open, so no request was sent."""
 

@@ -22,13 +22,16 @@ def safe_name(value: str) -> str:
     return name[:200]
 
 
-def make_directory(path: Path) -> None:
-    """Create ``path`` and its parents, readable by the owner only."""
+def make_directory(path: Path, mode: int = DIRECTORY_MODE) -> None:
+    """Create ``path`` and its parents, by default readable by the owner only."""
     if path.is_dir():
         return
     try:
-        make_directory(path.parent)
-        path.mkdir(mode=DIRECTORY_MODE, exist_ok=True)
+        make_directory(path.parent, mode)
+        path.mkdir(mode=DIRECTORY_MODE)
+        path.chmod(mode)  # the process mask limits mkdir
+    except FileExistsError:
+        return  # somebody else was faster
     except OSError as exc:
         raise DeliveryError(f"cannot create {path}: {exc.strerror}") from exc
 

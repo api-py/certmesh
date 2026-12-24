@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import email.utils
+import ssl
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Protocol
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import requests
 from urllib3.exceptions import (
     ConnectTimeoutError,
+    HTTPError,
     MaxRetryError,
     NameResolutionError,
     NewConnectionError,
@@ -23,20 +25,24 @@ from certmesh.errors import (
     AuthenticationError,
     ConfigurationError,
     NotFoundError,
+    NotSentError,
     RejectedError,
     TransientError,
 )
 from certmesh.logs import redact
-from certmesh.resilience import Upstream, execute
+from certmesh.resilience import Runtime, Upstream, execute, time_left
 
 MAX_DETAIL = 300
+PIECE_BYTES = 65_536
 NEVER_CONNECTED = (ConnectTimeoutError, NameResolutionError, NewConnectionError)
 
 
 class Send(Protocol):
     """Send one request and return the successful response.
 
-    ``label`` replaces the path in logs and errors when the path itself is confidential.
+    ``hidden`` fills placeholders of the path. Logs and errors show the placeholder,
+    so a confidential part of an address never gets there.
+    ``accept`` recognises an answer that is returned although its status is an error.
     """
 
     def __call__(
@@ -49,7 +55,8 @@ class Send(Protocol):
         data: str | bytes | None = None,
         headers: Mapping[str, str] | None = None,
         idempotent: bool | None = None,
-        label: str = "",
+        hidden: Mapping[str, str] | None = None,
+        accept: Callable[[requests.Response], bool] | None = None,
     ) -> requests.Response: ...
 
 
@@ -115,7 +122,9 @@ def make_send(
     root = base_url.rstrip("/")
     origin = urlsplit(root)[:2]
     auth = credentials or static_credentials({})
-    timeout = (timeouts.connect_timeout_seconds, timeouts.read_timeout_seconds)
+    connect, read = timeouts.connect_timeout_seconds, timeouts.read_timeout_seconds
+    # With less time than this an order could not wait for its answer.
+    worthwhile = min(read, upstream.limits.operation_deadline_seconds / 2)
 
     def send(
         method: str,
@@ -126,19 +135,26 @@ def make_send(
         data: str | bytes | None = None,
         headers: Mapping[str, str] | None = None,
         idempotent: bool | None = None,
-        label: str = "",
+        hidden: Mapping[str, str] | None = None,
+        accept: Callable[[requests.Response], bool] | None = None,
     ) -> requests.Response:
         safe = method in {"GET", "HEAD", "LIST"} if idempotent is None else idempotent
         url = path if "://" in path else f"{root}/{path.lstrip('/')}"
         if urlsplit(url)[:2] != origin:  # credentials must not leave the upstream
             raise RejectedError(f"{upstream.name}: {url} is on another host")
-        description = f"{upstream.name} {method} {label or urlsplit(url).path}"
+        description = f"{upstream.name} {method} {urlsplit(url).path}"
+        address = url
+        for placeholder, value in (hidden or {}).items():
+            address = address.replace(placeholder, quote(value, safe=""))
 
         def attempt(authorization: Mapping[str, str]) -> requests.Response:
+            left = time_left(upstream.runtime)
+            if not safe and left < worthwhile:
+                raise NotSentError(f"{description}: not enough time is left to send this")
             try:
                 response = session.request(
                     method,
-                    url,
+                    address,
                     json=json,
                     params=params,
                     data=data,
@@ -147,12 +163,18 @@ def make_send(
                         **authorization,
                         **(headers or {}),
                     },
-                    timeout=timeout,
+                    timeout=(min(connect, left), min(read, left)),
                     verify=verify,
                     allow_redirects=False,
+                    stream=True,
                 )
             except requests.RequestException as exc:
                 raise _from_exception(description, exc) from exc
+            except OSError as exc:  # requests reports a missing CA bundle this way
+                raise ConfigurationError(f"{description}: {exc}") from exc
+            _read_body(description, response, upstream.runtime)
+            if accept and accept(response):
+                return response
             _raise_for_status(description, response, upstream.runtime.now())
             return response
 
@@ -186,8 +208,40 @@ def json_object(response: requests.Response) -> dict[str, Any]:
     return body
 
 
+def _read_body(description: str, response: requests.Response, runtime: Runtime) -> None:
+    """Read the answer piece by piece.
+
+    The timeout of ``requests`` covers each piece only, so an upstream that sends
+    a byte now and then could hold a request for ever.
+    """
+    pieces: list[bytes] = []
+    try:
+        while piece := response.raw.read1(PIECE_BYTES, decode_content=True):
+            pieces.append(piece)
+            if time_left(runtime) <= 0:
+                raise TransientError(f"{description}: the answer took too long")
+    except HTTPError as exc:
+        raise TransientError(f"{description}: the answer broke off") from exc
+    else:
+        # requests has no public way to supply a body that was read elsewhere.
+        response._content = b"".join(pieces)
+        response._content_consumed = True  # type: ignore[attr-defined]
+    finally:
+        response.close()
+
+
+def _certificate_refused(exc: BaseException) -> bool:
+    """Whether a TLS failure is about the certificate, so nothing was sent."""
+    current: Any = exc
+    while isinstance(current, BaseException):
+        if isinstance(current, ssl.SSLCertVerificationError):
+            return True
+        current = getattr(current, "reason", None) or next(iter(current.args), None)
+    return False
+
+
 def _from_exception(description: str, exc: requests.RequestException) -> Exception:
-    if isinstance(exc, requests.exceptions.SSLError):
+    if isinstance(exc, requests.exceptions.SSLError) and _certificate_refused(exc):
         return ConfigurationError(f"{description}: TLS verification failed, check the CA bundle")
     if isinstance(exc, requests.exceptions.InvalidURL | requests.exceptions.InvalidHeader):
         return ConfigurationError(f"{description}: {type(exc).__name__}")
